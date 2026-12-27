@@ -10,7 +10,7 @@ import numpy as np
 import pyvista as pv
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication,
@@ -44,9 +44,49 @@ from model import (
     save_project,
     unique_name,
 )
-from openems_bridge import axis_limits, save_touchstone, simulate, validate
+from openems_bridge import (
+    axis_limits,
+    network_checks,
+    save_touchstone,
+    simulate,
+    validate,
+)
 
-SIM_TIPS = {
+PROP_TIPS = {
+    "name": "Name shown in the project tree.",
+    "kind": "Material type: metal or dielectric. Metal is treated as a conductor.",
+    "solid_kind": "Primitive shape: box, cylinder, or sphere.",
+    "epsilon": "Relative permittivity of a dielectric. Ignored for metals.",
+    "color": "Display color in the 3D view, for example #c4a35a.",
+    "transparency": "Display transparency from 0 (opaque) to 1 (invisible).",
+    "display": "How solids with this material are drawn: solid or wireframe.",
+    "material": "Material assigned to this solid.",
+    "origin": (
+        "Origin coordinate in millimetres. Boxes and ports use the start "
+        "corner, spheres use the center, and cylinders use the base center."
+    ),
+    "size": (
+        "Extent from the origin along this axis, in millimetres. "
+        "A size of 0 makes a sheet."
+    ),
+    "radius": "Sphere radius, in millimetres. Must be greater than 0.",
+    "axis": "Cylinder axis: x, y, or z.",
+    "diameter": "Cylinder diameter, in millimetres. Must be greater than 0.",
+    "height": "Cylinder length along its axis, in millimetres. May be negative.",
+    "priority": "Overlap priority. Where solids overlap, the higher priority wins.",
+    "number": "Port index used in S-parameter names such as S11.",
+    "metal": "Metal material used for the microstrip conductor.",
+    "prop_dir": "Propagation direction of the microstrip, for example x or -x.",
+    "exc_dir": "Excitation direction of the port, usually the substrate normal.",
+    "feed_shift_scale": (
+        "Feed shift as a multiple of mesh_res, applied while a port is excited."
+    ),
+    "meas_shift": (
+        "Distance from the port start to the measurement plane, in millimetres."
+    ),
+    "feed_r": "Feed resistance in ohms. Microstrip ports need a finite value such as 50.",
+    "spacing": "Distance between grid lines, in millimetres. Must be greater than 0.",
+    "plane": "Coordinate plane of the 2D grid: xy, xz, or yz.",
     "f0": "Center frequency of the Gaussian excitation, in hertz.",
     "fc": (
         "20 dB half-bandwidth of the Gaussian excitation, in hertz. "
@@ -75,8 +115,21 @@ SIM_TIPS = {
     ),
 }
 
+
+def _prop_tip(kind, label):
+    """Return the hover text for one property field."""
+    if label.endswith("_pad"):
+        return PROP_TIPS["pad"]
+    if len(label) > 2 and label[-2] == "_" and label[-1] in "xyz":
+        label = label[:-2]
+    if label == "kind" and kind == "solid":
+        return PROP_TIPS["solid_kind"]
+    return PROP_TIPS.get(label)
+
 FACE_NAMES = ("xmin", "xmax", "ymin", "ymax", "zmin", "zmax")
 BC_TYPES = ("PEC", "PMC", "MUR", "PML_8")
+GRID_PLANES = ("xy", "xz", "yz")
+GRID_AXES = {"xy": (2, 0, 1), "xz": (1, 0, 2), "yz": (0, 1, 2)}
 BC_COLORS = {"PEC": "#e0c36a", "PMC": "#c77dff", "MUR": "#7dcea0"}
 JSON_FILTER = "EMSGUI project (*.json)"
 PLOT_FORMATS = ("Magnitude (dB)", "Phase", "Smith chart")
@@ -172,6 +225,104 @@ def _bc_color(name):
     return BC_COLORS.get(name, "#d0d7e2")
 
 
+def _grid_coords(low, high, spacing):
+    """Return grid coordinates from low to high at the given spacing."""
+    first = np.ceil((low - 1e-9) / spacing) * spacing
+    if first > high:
+        return np.array([])
+    count = int(np.floor((high - first) / spacing + 1e-9)) + 1
+    return first + spacing * np.arange(count)
+
+
+def _world_point(renderer, x, y, depth):
+    """Return the world point for one display coordinate."""
+    renderer.SetDisplayPoint(float(x), float(y), float(depth))
+    renderer.DisplayToWorld()
+    world = renderer.GetWorldPoint()
+    if world[3] == 0:
+        return None
+    return np.array(world[:3], dtype=float) / world[3]
+
+
+def _plane_hit(near, far, axis):
+    """Return the intersection of a view ray with a coordinate plane through 0."""
+    delta = far[axis] - near[axis]
+    if abs(delta) < 1e-12:
+        return None
+    fraction = -near[axis] / delta
+    if fraction < 0.0:
+        return None
+    return near + fraction * (far - near)
+
+
+def _clamp_hit(hit, camera, axis, max_dist):
+    """Keep a plane hit within a finite distance of the camera."""
+    offset = hit - camera
+    dist = float(np.linalg.norm(offset))
+    if dist <= max_dist or dist == 0.0:
+        return hit
+    clamped = camera + offset * (max_dist / dist)
+    clamped[axis] = 0.0
+    return clamped
+
+
+def _viewport_border(width, height, count=16):
+    """Return display points along the viewport border."""
+    samples = []
+    for i in range(count + 1):
+        across = width * i / count
+        up = height * i / count
+        samples.extend(((across, 0.0), (across, height), (0.0, up), (width, up)))
+    return samples
+
+
+def _plane_hits(renderer, samples, axis, camera, max_dist):
+    """Return clamped plane hits for the given display samples."""
+    hits = []
+    for x, y in samples:
+        near = _world_point(renderer, x, y, 0.0)
+        far = _world_point(renderer, x, y, 1.0)
+        if near is None or far is None:
+            continue
+        hit = _plane_hit(near, far, axis)
+        if hit is not None:
+            hits.append(_clamp_hit(hit, camera, axis, max_dist))
+    return hits
+
+
+def _axis_point(axis_a, axis_b, value_a, value_b):
+    """Return a point on a coordinate plane through the origin."""
+    point = [0.0, 0.0, 0.0]
+    point[axis_a] = value_a
+    point[axis_b] = value_b
+    return point
+
+
+def _grid_mesh(plane, low, high, spacing):
+    """Return a 2D line grid on one coordinate plane."""
+    axis_a, axis_b = GRID_AXES[plane][1:]
+    coords_a = _grid_coords(low[0], high[0], spacing)
+    coords_b = _grid_coords(low[1], high[1], spacing)
+    if not (len(coords_a) and len(coords_b)):
+        return pv.PolyData()
+    points = []
+    lines = []
+    for value in coords_a:
+        index = len(points)
+        points.append(_axis_point(axis_a, axis_b, value, coords_b[0]))
+        points.append(_axis_point(axis_a, axis_b, value, coords_b[-1]))
+        lines.extend((2, index, index + 1))
+    for value in coords_b:
+        index = len(points)
+        points.append(_axis_point(axis_a, axis_b, coords_a[0], value))
+        points.append(_axis_point(axis_a, axis_b, coords_a[-1], value))
+        lines.extend((2, index, index + 1))
+    mesh = pv.PolyData()
+    mesh.points = np.array(points, dtype=float)
+    mesh.lines = np.array(lines)
+    return mesh
+
+
 class SimWorker(QThread):
     """Run openEMS off the GUI thread."""
 
@@ -210,6 +361,7 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self._fit_view = True
         self._pick_items = {}
         self._press_pos = None
+        self._grid_busy = False
         self._build_ui()
         self._fill_tree()
         self._refresh_view()
@@ -256,9 +408,14 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self.tree.itemChanged.connect(self._on_tree_item)
 
         self.plotter = QtInteractor(self)
-        self.plotter.set_background("#1e2430")
+        self.plotter.set_background("white")
         self.plotter.iren.add_observer("LeftButtonPressEvent", self._view_press)
         self.plotter.iren.add_observer("LeftButtonReleaseEvent", self._view_release)
+        self.plotter.iren.add_observer("InteractionEvent", self._on_camera_move)
+        self.plotter.iren.add_observer("EndInteractionEvent", self._on_camera_move)
+        self.plotter.iren.add_observer("MouseWheelForwardEvent", self._on_camera_move)
+        self.plotter.iren.add_observer("MouseWheelBackwardEvent", self._on_camera_move)
+        self.plotter.iren.add_observer("ConfigureEvent", self._on_camera_move)
 
         self.prop_box = QWidget()
         self.prop_form = QFormLayout(self.prop_box)
@@ -396,11 +553,17 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             self._check_item(item, faces[i])
             bounds.addChild(item)
         self._check_group(bounds, faces)
+        axes = QTreeWidgetItem(["Axes"])
+        axes.setData(0, Qt.ItemDataRole.UserRole, ("axes", 0))
+        self._check_item(axes, self.project.axes_visible)
+        grid = QTreeWidgetItem(["Grid"])
+        grid.setData(0, Qt.ItemDataRole.UserRole, ("grid", 0))
+        self._check_item(grid, self.project.grid_visible)
         sim = QTreeWidgetItem(["Simulation"])
         sim.setData(0, Qt.ItemDataRole.UserRole, ("sim", 0))
         results = QTreeWidgetItem(["Results"])
         results.setData(0, Qt.ItemDataRole.UserRole, ("results", 0))
-        root.addChildren([mats, solids, ports, bounds, sim, results])
+        root.addChildren([mats, solids, ports, bounds, axes, grid, sim, results])
         self.tree.addTopLevelItem(root)
         self.tree.expandAll()
 
@@ -436,10 +599,10 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self.fields = {}
 
     def _set_tip(self, widget, label):
-        """Attach a simulation-setup tooltip to a property row."""
-        tip = SIM_TIPS.get(label)
-        if tip is None and label.endswith("_pad"):
-            tip = SIM_TIPS["pad"]
+        """Attach a hover tooltip to a property row."""
+        current = self.tree.currentItem()
+        data = current.data(0, Qt.ItemDataRole.UserRole) if current else None
+        tip = _prop_tip(data[0] if data else None, label)
         if not tip:
             return
         widget.setToolTip(tip)
@@ -503,8 +666,6 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             self._add_rect_fields(port.start, port.stop)
             self._add_field("prop_dir", port.prop_dir)
             self._add_field("exc_dir", port.exc_dir)
-            self._add_field("excite", port.excite)
-            self._add_field("feed_shift", port.feed_shift)
             self._add_field("meas_shift", port.meas_shift)
             self._add_field("feed_r", port.feed_r)
         elif kind == "boundaries":
@@ -513,11 +674,15 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         elif kind == "boundary":
             self._add_choice("type", self.project.sim.boundaries[index], BC_TYPES)
             self._add_field("pad", self.project.sim.pads[index])
+        elif kind == "grid":
+            self._add_field("spacing", self.project.grid_spacing)
+            self._add_choice("plane", self.project.grid_plane, GRID_PLANES, editable=False)
         elif kind == "sim":
             sim = self.project.sim
             self._add_field("f0", sim.f0)
             self._add_field("fc", sim.fc)
             self._add_field("mesh_res", sim.mesh_res)
+            self._add_field("feed_shift_scale", sim.feed_shift_scale)
             self._add_field("nr_ts", sim.nr_ts)
             self._add_field("end_criteria", sim.end_criteria)
             self._add_field("ref_impedance", sim.ref_impedance)
@@ -697,8 +862,6 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         port.start, port.stop = self._rect_from_fields()
         port.prop_dir = self._text("prop_dir")
         port.exc_dir = self._text("exc_dir")
-        port.excite = float(self._text("excite"))
-        port.feed_shift = float(self._text("feed_shift"))
         port.meas_shift = float(self._text("meas_shift"))
         port.feed_r = float(self._text("feed_r"))
         current.setText(0, port.name)
@@ -713,11 +876,24 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             current.setText(
                 0, f"{FACE_NAMES[index]} ({self.project.sim.boundaries[index]})"
             )
+        elif kind == "grid":
+            spacing = float(self._text("spacing"))
+            if spacing <= 0:
+                raise ValueError("spacing must be > 0")
+            self.project.grid_spacing = spacing
+            plane = self._text("plane")
+            if plane not in GRID_PLANES:
+                raise ValueError("plane must be xy, xz, or yz")
+            self.project.grid_plane = plane
         elif kind == "sim":
             sim = self.project.sim
             sim.f0 = float(self._text("f0"))
             sim.fc = float(self._text("fc"))
             sim.mesh_res = float(self._text("mesh_res"))
+            scale = float(self._text("feed_shift_scale"))
+            if scale < 0:
+                raise ValueError("feed_shift_scale must be >= 0")
+            sim.feed_shift_scale = scale
             sim.nr_ts = int(float(self._text("nr_ts")))
             sim.end_criteria = float(self._text("end_criteria"))
             sim.ref_impedance = float(self._text("ref_impedance"))
@@ -909,6 +1085,10 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             self.project.sim.face_visible[index] = visible
         elif kind == "boundaries":
             self.project.sim.face_visible = [visible] * 6
+        elif kind == "axes":
+            self.project.axes_visible = visible
+        elif kind == "grid":
+            self.project.grid_visible = visible
         else:
             return False
         return True
@@ -919,6 +1099,8 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         try:
             root = self.tree.topLevelItem(0)
             solids, ports, bounds = root.child(1), root.child(2), root.child(3)
+            self._check_item(root.child(4), self.project.axes_visible)
+            self._check_item(root.child(5), self.project.grid_visible)
             for i, solid in enumerate(self.project.solids):
                 self._check_item(solids.child(i), solid.visible)
             self._check_group(solids, [solid.visible for solid in self.project.solids])
@@ -956,7 +1138,7 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             changed = self._set_item_visible(item, visible) or changed
         if not changed:
             QMessageBox.warning(
-                self, "Visibility", "Select a solid, port, or boundary."
+                self, "Visibility", "Select a solid, port, boundary, axes, or grid."
             )
             return
         self._sync_checks()
@@ -982,13 +1164,17 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self._draw_solids()
         self._draw_ports(data)
         self._draw_boundaries(data)
-        self.plotter.add_axes()
+        if self.project.axes_visible:
+            self._draw_axes()
+        self.plotter.add_axes(color="#222222")
         if reset:
             self.plotter.reset_camera()
             self._camera_ready = True
             self._fit_view = False
         else:
             self.plotter.camera_position = camera
+        if self.project.grid_visible:
+            self._draw_grid()
 
     def _remember_actor(self, actor, kind, index):
         """Map a viewport actor back to its tree item."""
@@ -1021,7 +1207,7 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
                 continue
             actor = self.plotter.add_mesh(
                 _display_box(port.start, port.stop),
-                color="#e85d4c" if port.excite else "#4c8fe8",
+                color="#4c8fe8",
                 style="wireframe",
                 line_width=4 if data == ("port", i) else 2,
                 reset_camera=False,
@@ -1037,13 +1223,93 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             selected = data in (("boundary", i), ("boundaries", 0))
             actor = self.plotter.add_mesh(
                 _boundary_face(low, high, i),
-                color="#ffffff" if data == ("boundary", i) else _bc_color(name),
+                color="#111111" if data == ("boundary", i) else _bc_color(name),
                 style="wireframe",
                 line_width=3 if selected else 1.5,
                 lighting=False,
                 reset_camera=False,
             )
             self._remember_actor(actor, "boundary", i)
+
+    def _draw_grid(self):
+        """Draw the 2D grid so it fills the current view."""
+        spacing = self.project.grid_spacing
+        plane = self.project.grid_plane
+        if spacing <= 0 or plane not in GRID_AXES:
+            return
+        low, high = self._visible_grid_bounds(plane)
+        mesh = _grid_mesh(plane, low, high, spacing)
+        if mesh.n_points == 0:
+            return
+        self.plotter.add_mesh(
+            mesh,
+            name="grid",
+            color="#b0b0b0",
+            line_width=1,
+            pickable=False,
+            reset_camera=False,
+            render=False,
+        )
+        self.plotter.reset_camera_clipping_range()
+        self.plotter.render()
+
+    def _visible_grid_bounds(self, plane):
+        """Return the grid-plane bounds that cover the current viewport."""
+        const, axis_a, axis_b = GRID_AXES[plane]
+        width, height = self.plotter.window_size
+        if width < 2 or height < 2:
+            return self._fallback_grid_bounds(axis_a, axis_b)
+        camera = np.array(self.plotter.camera.position, dtype=float)
+        reach = max(float(self.plotter.camera.distance) * 24.0, self.project.grid_spacing)
+        hits = _plane_hits(
+            self.plotter.renderer,
+            _viewport_border(width, height),
+            const,
+            camera,
+            reach,
+        )
+        if len(hits) < 2:
+            return self._fallback_grid_bounds(axis_a, axis_b)
+        lows = [min(hit[axis] for hit in hits) for axis in (axis_a, axis_b)]
+        highs = [max(hit[axis] for hit in hits) for axis in (axis_a, axis_b)]
+        pad = [max(highs[i] - lows[i], self.project.grid_spacing) * 0.05 for i in range(2)]
+        return [lows[i] - pad[i] for i in range(2)], [highs[i] + pad[i] for i in range(2)]
+
+    def _fallback_grid_bounds(self, axis_a, axis_b):
+        """Return a grid extent around the camera focus when the plane is edge-on."""
+        focal = np.array(self.plotter.camera.focal_point, dtype=float)
+        radius = max(float(self.plotter.camera.distance), self.project.grid_spacing)
+        low = [focal[axis_a] - radius, focal[axis_b] - radius]
+        high = [focal[axis_a] + radius, focal[axis_b] + radius]
+        return low, high
+
+    def _on_camera_move(self, *_args):
+        """Refresh the infinite grid after the camera moves."""
+        if self._grid_busy or not self.project.grid_visible:
+            return
+        self._grid_busy = True
+        try:
+            self.plotter.remove_actor("grid", reset_camera=False, render=False)
+            self._draw_grid()
+        finally:
+            self._grid_busy = False
+
+    def _draw_axes(self):
+        """Draw the x/y/z axis lines through the model domain."""
+        low, high = axis_limits(self.project)
+        colors = ("#c0392b", "#1e8449", "#2471a3")
+        for axis, color in enumerate(colors):
+            start = [0.0, 0.0, 0.0]
+            stop = [0.0, 0.0, 0.0]
+            start[axis] = min(float(low[axis]), 0.0)
+            stop[axis] = max(float(high[axis]), 0.0)
+            self.plotter.add_mesh(
+                pv.Line(start, stop),
+                color=color,
+                line_width=3,
+                pickable=False,
+                reset_camera=False,
+            )
 
     def _view_press(self, *_args):
         """Record the left-button press position in the 3D view."""
@@ -1269,7 +1535,7 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self.log.appendPlainText(f"Saved Touchstone results to {path}.")
 
     def _validate(self):
-        """Run openEMS preprocessing and report mesh size, timestep, and warnings."""
+        """Run openEMS preprocessing and report mesh, ports, and warnings."""
         if self.worker is not None and self.worker.isRunning():
             return
         self._apply_fields()
@@ -1305,6 +1571,10 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self.run_action.setEnabled(True)
         self.log.appendPlainText("Simulation finished.")
         self.result = result
+        try:
+            self.log.appendPlainText(network_checks(self.project, result))
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            self.log.appendPlainText(f"Network checks failed: {exc}")
         self._fill_plot_list()
         self._redraw_plot()
         self.tabs.setCurrentIndex(1)
@@ -1314,6 +1584,11 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self.run_action.setEnabled(True)
         self.log.appendPlainText(f"Simulation failed: {message}")
         QMessageBox.critical(self, "Simulation failed", message)
+
+    def showEvent(self, event):  # pylint: disable=invalid-name
+        """Rebuild the grid after the viewport receives its real size."""
+        super().showEvent(event)
+        QTimer.singleShot(0, self._on_camera_move)
 
     def closeEvent(self, event):  # pylint: disable=invalid-name
         """Prompt for unsaved changes, then close the VTK viewport."""

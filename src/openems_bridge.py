@@ -175,7 +175,11 @@ def build_simulation(project):
                 port.prop_dir,
                 port.exc_dir,
                 excite=port.excite,
-                FeedShift=port.feed_shift,
+                FeedShift=(
+                    project.sim.feed_shift_scale * project.sim.mesh_res
+                    if port.excite
+                    else 0.0
+                ),
                 MeasPlaneShift=port.meas_shift,
                 Feed_R=port.feed_r,
                 priority=port.priority,
@@ -195,7 +199,7 @@ def _drive_port(project, driven):
     """Excite one port and return the previous excitation values."""
     saved = [port.excite for port in project.ports]
     for i, port in enumerate(project.ports):
-        port.excite = (port.excite or -1.0) if i == driven else 0.0
+        port.excite = -1.0 if i == driven else 0.0
     return saved
 
 
@@ -234,6 +238,46 @@ def _openems_exe():
     return exe
 
 
+def _prop_axis(prop_dir):
+    """Return the axis index for a propagation direction such as x or -y."""
+    text = str(prop_dir).strip().lower()
+    if text in ("0", "1", "2"):
+        return int(text)
+    if text and text[-1] in "xyz":
+        return "xyz".index(text[-1])
+    raise ValueError(f"invalid prop_dir: {prop_dir}")
+
+
+def _port_warnings(project):
+    """Warn when a port is too short or its measurement plane is misplaced."""
+    mesh_res = project.sim.mesh_res
+    feed = project.sim.feed_shift_scale * mesh_res
+    need = feed + 4.0 * mesh_res
+    warnings = []
+    for port in project.ports:
+        axis = _prop_axis(port.prop_dir)
+        length = abs(float(port.stop[axis]) - float(port.start[axis]))
+        if length < need:
+            warnings.append(
+                f"Warning: {port.name} length {length:.4g} mm is below "
+                f"the minimum {need:.4g} mm along {port.prop_dir}"
+            )
+        min_shift = feed + 2.0 * mesh_res
+        max_shift = length - 2.0 * mesh_res
+        shift = float(port.meas_shift)
+        if shift < min_shift:
+            warnings.append(
+                f"Warning: {port.name} meas_shift {shift:.4g} mm is below "
+                f"the minimum {min_shift:.4g} mm"
+            )
+        elif shift > max_shift:
+            warnings.append(
+                f"Warning: {port.name} meas_shift {shift:.4g} mm is above "
+                f"the maximum {max_shift:.4g} mm"
+            )
+    return warnings
+
+
 def _setup_lines(text):
     """Keep the openEMS setup summary and any warning or error lines."""
     keys = (
@@ -255,16 +299,21 @@ def validate(project, sim_path):
     """Build the mesh, run openEMS preprocessing, and return a setup report."""
     sim_path = os.path.abspath(sim_path)
     os.makedirs(sim_path, exist_ok=True)
-    fdtd, _ports = build_simulation(project)
-    xml = os.path.join(sim_path, "validate.xml")
-    fdtd.Write2XML(xml)
-    proc = subprocess.run(
-        [_openems_exe(), xml, "--no-simulation"],
-        cwd=sim_path,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    saved = _drive_port(project, 0) if project.ports else None
+    try:
+        fdtd, _ports = build_simulation(project)
+        xml = os.path.join(sim_path, "validate.xml")
+        fdtd.Write2XML(xml)
+        proc = subprocess.run(
+            [_openems_exe(), xml, "--no-simulation"],
+            cwd=sim_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        if saved is not None:
+            _restore_excite(project, saved)
     text = (proc.stdout or "") + "\n" + (proc.stderr or "")
     lines = _setup_lines(text)
     if not any(line.startswith("FDTD simulation size:") for line in lines):
@@ -275,6 +324,7 @@ def validate(project, sim_path):
         f"S-parameter sweep: {ports} port excitation(s), "
         f"up to {project.sim.nr_ts} timesteps each"
     )
+    lines.extend(_port_warnings(project))
     warnings = [line for line in lines if "Warning" in line or "Error" in line]
     if not warnings:
         lines.append("openEMS setup warnings: none")
@@ -308,6 +358,36 @@ def save_touchstone(path, result, ports, ref_impedance):
         lines.append(" ".join(values))
     with open(path, "w", encoding="utf-8") as handle:
         handle.write("\n".join(lines) + "\n")
+
+
+def _result_network(project, result):
+    """Build a scikit-rf Network from a completed S-parameter sweep."""
+    from skrf import Network  # pylint: disable=import-outside-toplevel
+
+    numbers = sorted(port.number for port in project.ports)
+    freq = np.asarray(result["freq"], dtype=float)
+    s_params = np.zeros((len(freq), len(numbers), len(numbers)), dtype=complex)
+    for recv_i, recv in enumerate(numbers):
+        for drive_i, drive in enumerate(numbers):
+            s_params[:, recv_i, drive_i] = result["s"][_s_name(recv, drive)]
+    return Network(f=freq, s=s_params, z0=project.sim.ref_impedance)
+
+
+def network_checks(project, result):
+    """Return IEEE 370 passivity, reciprocity, and causality scores."""
+    from skrf.calibration.deembedding import (  # pylint: disable=import-outside-toplevel
+        IEEEP370_FD_QM,
+    )
+
+    ntwk = _result_network(project, result)
+    if ntwk.nports < 2:
+        raise ValueError("network checks need at least two ports")
+    quality = IEEEP370_FD_QM().check_se_quality(ntwk)
+    lines = ["Network checks:"]
+    for name in ("passivity", "reciprocity", "causality"):
+        item = quality[name]
+        lines.append(f"{name} is {item['evaluation']} ({item['value']:.2f}%)")
+    return "\n".join(lines)
 
 
 def simulate(project, sim_path, log=None):

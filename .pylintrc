@@ -6,5 +6,11 @@ py-version = 3.13.0
 # Maximum number of arguments for function / method
 max-args=10
 
+# Maximum number of attributes for a class
+max-attributes=10
+
+# Maximum number of locals for a function / method
+max-locals=20
+
 [FORMAT]
 max-module-lines=5000

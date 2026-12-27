@@ -49,7 +49,6 @@ class Port:  # pylint: disable=too-many-instance-attributes
     prop_dir: str = "x"
     exc_dir: str = "z"
     excite: float = 0.0
-    feed_shift: float = 0.0
     meas_shift: float = 0.0
     feed_r: float = 50.0
     priority: int = 10
@@ -67,6 +66,7 @@ class SimSettings:  # pylint: disable=too-many-instance-attributes
         default_factory=lambda: ["PML_8", "PML_8", "PML_8", "PML_8", "PEC", "PML_8"]
     )
     mesh_res: float = 1.6
+    feed_shift_scale: float = 2.0
     nr_ts: int = 40000
     end_criteria: float = 1e-3
     pads: list = field(
@@ -84,6 +84,10 @@ class Project:
     solids: list
     ports: list
     sim: SimSettings
+    axes_visible: bool = True
+    grid_visible: bool = True
+    grid_spacing: float = 5.0
+    grid_plane: str = "xy"
 
 
 def unique_name(names, prefix):
@@ -165,7 +169,6 @@ def default_microstrip():
                 [-18.0, -width / 2, height],
                 [-8.0, width / 2, 0.0],
                 excite=-1.0,
-                feed_shift=2 * mesh_res,
                 meas_shift=4.0,
                 feed_r=50.0,
             ),
@@ -234,7 +237,6 @@ def project_from_dict(data):
                 item.get("prop_dir", "x"),
                 item.get("exc_dir", "z"),
                 float(item.get("excite", 0.0)),
-                float(item.get("feed_shift", 0.0)),
                 float(item.get("meas_shift", 0.0)),
                 float(item.get("feed_r", 50.0)),
                 int(item.get("priority", 10)),
@@ -248,12 +250,17 @@ def project_from_dict(data):
             fc=float(sim["fc"]),
             boundaries=list(sim["boundaries"]),
             mesh_res=float(sim["mesh_res"]),
+            feed_shift_scale=float(sim.get("feed_shift_scale", 2.0)),
             nr_ts=int(sim["nr_ts"]),
             end_criteria=float(sim["end_criteria"]),
             pads=list(sim["pads"]),
             ref_impedance=float(sim.get("ref_impedance", 50.0)),
             face_visible=list(sim.get("face_visible", [True] * 6)),
         ),
+        axes_visible=bool(data.get("axes_visible", True)),
+        grid_visible=bool(data.get("grid_visible", True)),
+        grid_spacing=float(data.get("grid_spacing", 5.0)),
+        grid_plane=str(data.get("grid_plane", "xy")),
     )
 
 
