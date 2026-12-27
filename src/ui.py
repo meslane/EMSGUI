@@ -8,7 +8,6 @@ import tempfile
 
 import numpy as np
 import pyvista as pv
-import vtk
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from PySide6.QtCore import Qt, QThread, Signal
@@ -33,6 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from pyvistaqt import QtInteractor
+from vtkmodules.vtkRenderingCore import vtkCellPicker
 
 from model import (
     DISPLAY_KINDS,
@@ -218,19 +218,19 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
 
     def _build_menus(self):
         """Create the File, Simulation, and Modeler menus."""
-        bar = self.menuBar()
-        file_menu = bar.addMenu("File")
+        menu_bar = self.menuBar()
+        file_menu = menu_bar.addMenu("File")
         file_menu.addAction("New", self._new)
         file_menu.addAction("Open", self._open)
         file_menu.addAction("Save", self._save)
         file_menu.addAction("Save As", self._save_as)
         file_menu.addAction("Save Results", self._save_results)
 
-        sim_menu = bar.addMenu("Simulation")
+        sim_menu = menu_bar.addMenu("Simulation")
         self.validate_action = sim_menu.addAction("Validate", self._validate)
         self.run_action = sim_menu.addAction("Run simulation", self._run)
 
-        model_menu = bar.addMenu("Modeler")
+        model_menu = menu_bar.addMenu("Modeler")
         model_menu.addAction("Add Box", self._add_box)
         model_menu.addAction("Add Cylinder", self._add_cylinder)
         model_menu.addAction("Add Sphere", self._add_sphere)
@@ -936,7 +936,8 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         """Apply a tree checkbox change to the 3D view."""
         if self._updating:
             return
-        if not (item.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+        checkable = item.flags() & Qt.ItemFlag.ItemIsUserCheckable
+        if not checkable:
             return
         if item.checkState(0) == Qt.CheckState.PartiallyChecked:
             return
@@ -974,11 +975,28 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         """Redraw solids, ports, and boundary faces in the 3D viewport."""
         reset = self._fit_view or not self._camera_ready
         camera = None if reset else list(self.plotter.camera_position)
-        selected = {index for index, _solid in self._selected_solids()}
         current = self.tree.currentItem()
         data = current.data(0, Qt.ItemDataRole.UserRole) if current else None
         self.plotter.clear()
         self._pick_items = {}
+        self._draw_solids()
+        self._draw_ports(data)
+        self._draw_boundaries(data)
+        self.plotter.add_axes()
+        if reset:
+            self.plotter.reset_camera()
+            self._camera_ready = True
+            self._fit_view = False
+        else:
+            self.plotter.camera_position = camera
+
+    def _remember_actor(self, actor, kind, index):
+        """Map a viewport actor back to its tree item."""
+        self._pick_items[actor.GetAddressAsString("")] = (kind, index)
+
+    def _draw_solids(self):
+        """Draw visible solids and remember their actors."""
+        selected = {index for index, _solid in self._selected_solids()}
         for i, solid in enumerate(self.project.solids):
             if not solid.visible:
                 continue
@@ -994,41 +1012,38 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
                 show_edges=True,
                 reset_camera=False,
             )
-            self._pick_items[actor.GetAddressAsString("")] = ("solid", i)
+            self._remember_actor(actor, "solid", i)
+
+    def _draw_ports(self, data):
+        """Draw visible ports and remember their actors."""
         for i, port in enumerate(self.project.ports):
             if not port.visible:
                 continue
-            color = "#e85d4c" if port.excite else "#4c8fe8"
-            width = 4 if data == ("port", i) else 2
             actor = self.plotter.add_mesh(
                 _display_box(port.start, port.stop),
-                color=color,
+                color="#e85d4c" if port.excite else "#4c8fe8",
                 style="wireframe",
-                line_width=width,
+                line_width=4 if data == ("port", i) else 2,
                 reset_camera=False,
             )
-            self._pick_items[actor.GetAddressAsString("")] = ("port", i)
+            self._remember_actor(actor, "port", i)
+
+    def _draw_boundaries(self, data):
+        """Draw visible boundary faces and remember their actors."""
         low, high = axis_limits(self.project)
         for i, name in enumerate(self.project.sim.boundaries):
             if not self.project.sim.face_visible[i]:
                 continue
-            face_selected = data in (("boundary", i), ("boundaries", 0))
+            selected = data in (("boundary", i), ("boundaries", 0))
             actor = self.plotter.add_mesh(
                 _boundary_face(low, high, i),
                 color="#ffffff" if data == ("boundary", i) else _bc_color(name),
                 style="wireframe",
-                line_width=3 if face_selected else 1.5,
+                line_width=3 if selected else 1.5,
                 lighting=False,
                 reset_camera=False,
             )
-            self._pick_items[actor.GetAddressAsString("")] = ("boundary", i)
-        self.plotter.add_axes()
-        if reset:
-            self.plotter.reset_camera()
-            self._camera_ready = True
-            self._fit_view = False
-        else:
-            self.plotter.camera_position = camera
+            self._remember_actor(actor, "boundary", i)
 
     def _view_press(self, *_args):
         """Record the left-button press position in the 3D view."""
@@ -1043,7 +1058,7 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         pos = self.plotter.iren.get_event_position()
         if (pos[0] - start[0]) ** 2 + (pos[1] - start[1]) ** 2 > 25:
             return
-        picker = vtk.vtkCellPicker()
+        picker = vtkCellPicker()
         picker.SetTolerance(0.025)
         picker.Pick(pos[0], pos[1], 0, self.plotter.renderer)
         actor = picker.GetActor()

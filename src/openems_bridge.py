@@ -5,8 +5,6 @@ import subprocess
 
 import numpy as np
 
-from model import solid_bounds
-
 # CSXCAD only searches for its DLLs when CSXCAD_INSTALL_PATH is set.
 if os.name == "nt" and not (
     os.environ.get("CSXCAD_INSTALL_PATH") or os.environ.get("OPENEMS_INSTALL_PATH")
@@ -16,6 +14,7 @@ if os.name == "nt" and not (
 
 from CSXCAD import ContinuousStructure  # pylint: disable=wrong-import-position
 from openEMS import openEMS  # pylint: disable=wrong-import-position
+from model import solid_bounds
 
 
 def _port_bounds(port):

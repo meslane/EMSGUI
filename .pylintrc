@@ -1,9 +1,10 @@
 [MAIN]
-
 # Minimum supported python version
 py-version = 3.13.0
 
 [DESIGN]
-
 # Maximum number of arguments for function / method
 max-args=10
+
+[FORMAT]
+max-module-lines=5000
