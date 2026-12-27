@@ -1,0 +1,254 @@
+{
+  "materials": [
+    {
+      "name": "PEC",
+      "kind": "PEC",
+      "epsilon": 1.0,
+      "mue": 1.0,
+      "kappa": 0.0,
+      "sigma": 0.0,
+      "color": "#c4a35a",
+      "transparency": 0.0,
+      "display": "solid"
+    },
+    {
+      "name": "Substrate",
+      "kind": "material",
+      "epsilon": 3.3,
+      "mue": 1.0,
+      "kappa": 0.0,
+      "sigma": 0.0,
+      "color": "#13960c",
+      "transparency": 0.45,
+      "display": "solid"
+    }
+  ],
+  "solids": [
+    {
+      "name": "GND",
+      "material": "PEC",
+      "start": [
+        -27.5,
+        -16.0,
+        0.0
+      ],
+      "stop": [
+        27.5,
+        16.0,
+        0.0
+      ],
+      "priority": 10,
+      "kind": "box",
+      "center": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "radius": 1.0,
+      "visible": true,
+      "params": {
+        "size_y": "w_substrate",
+        "size_x": "l_substrate",
+        "origin_x": "-l_substrate/2",
+        "origin_y": "-w_substrate/2"
+      }
+    },
+    {
+      "name": "Substrate",
+      "material": "Substrate",
+      "start": [
+        -27.5,
+        -16.0,
+        0.0
+      ],
+      "stop": [
+        27.5,
+        16.0,
+        0.6
+      ],
+      "priority": 0,
+      "kind": "box",
+      "center": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "radius": 1.0,
+      "visible": true,
+      "params": {
+        "size_y": "w_substrate",
+        "size_x": "l_substrate",
+        "origin_x": "-l_substrate/2",
+        "origin_y": "-w_substrate/2",
+        "size_z": "h_trace"
+      }
+    },
+    {
+      "name": "Trace",
+      "material": "PEC",
+      "start": [
+        -16.0,
+        -0.71,
+        0.6
+      ],
+      "stop": [
+        16.0,
+        0.71,
+        0.6
+      ],
+      "priority": 10,
+      "kind": "box",
+      "center": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "radius": 1.0,
+      "visible": true,
+      "params": {
+        "origin_z": "h_trace",
+        "size_x": "l_trace",
+        "origin_x": "-l_trace/2",
+        "origin_y": "-w_trace/2",
+        "size_y": "w_trace"
+      }
+    },
+    {
+      "name": "Stub",
+      "material": "PEC",
+      "start": [
+        -0.71,
+        0.71,
+        0.6
+      ],
+      "stop": [
+        0.71,
+        10.71,
+        0.6
+      ],
+      "priority": 10,
+      "kind": "box",
+      "center": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "radius": 1.0,
+      "visible": true,
+      "params": {
+        "origin_z": "h_trace",
+        "origin_x": "-w_trace/2",
+        "size_x": "w_trace",
+        "size_y": "l_stub",
+        "origin_y": "w_trace/2"
+      }
+    }
+  ],
+  "ports": [
+    {
+      "name": "Port1",
+      "number": 1,
+      "start": [
+        26.0,
+        -0.71,
+        0.0
+      ],
+      "stop": [
+        16.0,
+        0.71,
+        0.6
+      ],
+      "prop_dir": "x",
+      "exc_dir": "z",
+      "excite": 0.0,
+      "meas_shift": 6.5,
+      "feed_r": 50.0,
+      "priority": 10,
+      "visible": true,
+      "params": {
+        "size_y": "w_trace",
+        "size_z": "h_trace",
+        "origin_y": "-w_trace/2",
+        "origin_x": "l_trace/2+10"
+      },
+      "show_prop_arrow": true,
+      "show_exc_arrows": true
+    },
+    {
+      "name": "Port2",
+      "number": 2,
+      "start": [
+        -26.0,
+        -0.71,
+        0.0
+      ],
+      "stop": [
+        -16.0,
+        0.71,
+        0.6
+      ],
+      "prop_dir": "x",
+      "exc_dir": "z",
+      "excite": 0.0,
+      "meas_shift": 6.5,
+      "feed_r": 50.0,
+      "priority": 10,
+      "visible": true,
+      "params": {
+        "size_y": "w_trace",
+        "size_z": "h_trace",
+        "origin_y": "-w_trace/2",
+        "origin_x": "-l_trace/2-10"
+      },
+      "show_prop_arrow": true,
+      "show_exc_arrows": true
+    }
+  ],
+  "sim": {
+    "unit": 0.001,
+    "f0": 2500000000.0,
+    "fc": 2500000000.0,
+    "boundaries": [
+      "PML_8",
+      "PML_8",
+      "PML_8",
+      "PML_8",
+      "PEC",
+      "PML_8"
+    ],
+    "mesh_res": 0.2,
+    "feed_shift_scale": 2.0,
+    "nr_ts": 40000,
+    "end_criteria": 0.01,
+    "pads": [
+      0.0,
+      0.0,
+      8.0,
+      8.0,
+      0.0,
+      8.0
+    ],
+    "ref_impedance": 50.0,
+    "face_visible": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "axes_visible": false,
+  "grid_visible": false,
+  "grid_spacing": 5.0,
+  "grid_plane": "xy",
+  "variables": {
+    "w_trace": 1.42,
+    "h_trace": 0.6,
+    "l_trace": 32.0,
+    "l_stub": 10.0,
+    "w_substrate": 32.0,
+    "l_substrate": 55.0
+  },
+  "version": 1
+}

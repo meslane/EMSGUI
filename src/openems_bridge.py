@@ -52,11 +52,15 @@ def _material_map(csx, project):
     """Create CSXCAD properties for each GUI material."""
     props = {}
     for material in project.materials:
-        if material.kind == "metal":
+        if material.kind == "PEC":
             props[material.name] = csx.AddMetal(material.name)
         else:
             props[material.name] = csx.AddMaterial(
-                material.name, epsilon=material.epsilon
+                material.name,
+                epsilon=material.epsilon,
+                mue=material.mue,
+                kappa=material.kappa,
+                sigma=material.sigma,
             )
     return props
 
@@ -124,7 +128,7 @@ def _build_mesh(fdtd, csx, project, props):
             values.add(port.stop[ny])
         mesh.AddLine(axis, sorted(values))
     for material in project.materials:
-        if material.kind == "metal":
+        if material.kind == "PEC":
             fdtd.AddEdges2Grid(
                 dirs="xy",
                 properties=props[material.name],
@@ -133,7 +137,7 @@ def _build_mesh(fdtd, csx, project, props):
     substrate_top = 0.0
     for solid in project.solids:
         material = next(m for m in project.materials if m.name == solid.material)
-        if material.kind == "dielectric" and material.name != "Air":
+        if material.kind != "PEC" and material.name != "Air":
             substrate_top = max(substrate_top, solid_bounds(solid)[1][2])
     if substrate_top > 0:
         mesh.AddLine("z", np.linspace(0.0, substrate_top, 5))
@@ -141,6 +145,9 @@ def _build_mesh(fdtd, csx, project, props):
         mesh.AddLine("z", high[2])
     mesh.SmoothMeshLines("all", project.sim.mesh_res)
     _drop_small_cells(mesh, project.sim.mesh_res / 8)
+    for port in project.ports:
+        for index, axis in enumerate("xyz"):
+            mesh.AddLine(axis, [float(port.start[index]), float(port.stop[index])])
 
 
 def _add_solid(prop, solid):
@@ -166,12 +173,13 @@ def build_simulation(project):
     _build_mesh(fdtd, csx, project, props)
     ports = []
     for port in project.ports:
+        start, stop = msl_ends(project, port)
         ports.append(
             fdtd.AddMSLPort(
                 port.number,
-                props[port.metal],
-                port.start,
-                port.stop,
+                props["PEC"],
+                start,
+                stop,
                 port.prop_dir,
                 port.exc_dir,
                 excite=port.excite,
@@ -182,7 +190,7 @@ def build_simulation(project):
                 ),
                 MeasPlaneShift=port.meas_shift,
                 Feed_R=port.feed_r,
-                priority=port.priority,
+                priority=_port_priority(project, port),
             )
         )
     return fdtd, ports
@@ -248,6 +256,117 @@ def _prop_axis(prop_dir):
     raise ValueError(f"invalid prop_dir: {prop_dir}")
 
 
+def _pec_names(project):
+    """Return the names of PEC materials."""
+    return {material.name for material in project.materials if material.kind == "PEC"}
+
+
+def _point_in_solid(solid, point):
+    """Return True if a point lies in or on a solid."""
+    if solid.kind == "sphere":
+        delta = [point[i] - solid.center[i] for i in range(3)]
+        return sum(value * value for value in delta) <= solid.radius**2 + 1e-12
+    if solid.kind == "cylinder":
+        start = np.array(solid.start, dtype=float)
+        axis = np.array(solid.stop, dtype=float) - start
+        length2 = float(np.dot(axis, axis))
+        offset = np.array(point, dtype=float) - start
+        if length2 == 0:
+            return float(np.linalg.norm(offset)) <= solid.radius + 1e-9
+        frac = min(1.0, max(0.0, float(np.dot(offset, axis) / length2)))
+        return float(np.linalg.norm(offset - frac * axis)) <= solid.radius + 1e-9
+    low, high = solid_bounds(solid)
+    return all(low[i] - 1e-9 <= point[i] <= high[i] + 1e-9 for i in range(3))
+
+
+def _pec_at(project, point):
+    """Return True if PEC metal or a PEC boundary occupies a point."""
+    low, high = axis_limits(project)
+    for axis in range(3):
+        on_low = abs(point[axis] - float(low[axis])) <= 1e-9
+        on_high = abs(point[axis] - float(high[axis])) <= 1e-9
+        if on_low and project.sim.boundaries[2 * axis] == "PEC":
+            return True
+        if on_high and project.sim.boundaries[2 * axis + 1] == "PEC":
+            return True
+    pec = _pec_names(project)
+    return any(
+        solid.material in pec and _point_in_solid(solid, point) for solid in project.solids
+    )
+
+
+def _port_plane_filled(project, port, axis, coord):
+    """Return True if PEC covers the port footprint on one excitation plane."""
+    low, high = _port_bounds(port)
+    across = [index for index in range(3) if index != axis]
+    for u in (0.0, 0.5, 1.0):
+        for v in (0.0, 0.5, 1.0):
+            point = [0.0, 0.0, 0.0]
+            point[axis] = coord
+            point[across[0]] = float(low[across[0]]) + u * float(
+                high[across[0]] - low[across[0]]
+            )
+            point[across[1]] = float(low[across[1]]) + v * float(
+                high[across[1]] - low[across[1]]
+            )
+            if not _pec_at(project, point):
+                return False
+    return True
+
+
+def _plane_pec_area(project, port, axis, coord):
+    """Return PEC area on a port plane; a PEC boundary counts as unbounded."""
+    low, high = axis_limits(project)
+    if abs(coord - float(low[axis])) <= 1e-9 and project.sim.boundaries[2 * axis] == "PEC":
+        return float("inf")
+    if (
+        abs(coord - float(high[axis])) <= 1e-9
+        and project.sim.boundaries[2 * axis + 1] == "PEC"
+    ):
+        return float("inf")
+    pec = _pec_names(project)
+    port_low, port_high = _port_bounds(port)
+    area = 0.0
+    for solid in project.solids:
+        if solid.material not in pec:
+            continue
+        bounds = solid_bounds(solid)
+        if coord < bounds[0][axis] - 1e-9 or coord > bounds[1][axis] + 1e-9:
+            continue
+        if any(
+            bounds[1][i] < port_low[i] - 1e-9 or bounds[0][i] > port_high[i] + 1e-9
+            for i in range(3)
+            if i != axis
+        ):
+            continue
+        span = [bounds[1][i] - bounds[0][i] for i in range(3) if i != axis]
+        area += span[0] * span[1]
+    return area
+
+
+def msl_ends(project, port):
+    """Return MSL start/stop with the strip at start and ground at stop."""
+    start = [float(value) for value in port.start]
+    stop = [float(value) for value in port.stop]
+    axis = _prop_axis(port.exc_dir)
+    start_filled = _port_plane_filled(project, port, axis, start[axis])
+    stop_filled = _port_plane_filled(project, port, axis, stop[axis])
+    swap = start_filled and not stop_filled
+    if start_filled and stop_filled:
+        swap = _plane_pec_area(project, port, axis, start[axis]) > _plane_pec_area(
+            project, port, axis, stop[axis]
+        )
+    if swap:
+        start[axis], stop[axis] = stop[axis], start[axis]
+    return start, stop
+
+
+def _port_priority(project, port):
+    """Return a port priority that stays above every solid."""
+    highest = max((solid.priority for solid in project.solids), default=0)
+    return max(int(port.priority), highest + 1)
+
+
 def _port_warnings(project):
     """Warn when a port is too short or its measurement plane is misplaced."""
     mesh_res = project.sim.mesh_res
@@ -295,6 +414,18 @@ def _setup_lines(text):
     return kept
 
 
+def _cell_size_line(project):
+    """Return mesh_res as a fraction of the free-space wavelength at f0."""
+    if project.sim.f0 <= 0:
+        return "Free-space cell size at f0: unavailable (f0 must be > 0)"
+    wavelength = 299792458.0 / project.sim.f0 / project.sim.unit
+    fraction = project.sim.mesh_res / wavelength
+    return (
+        f"Free-space cell size at f0: {fraction:.4g} wavelengths "
+        f"(mesh_res {project.sim.mesh_res:.4g} mm, lambda {wavelength:.4g} mm)"
+    )
+
+
 def validate(project, sim_path):
     """Build the mesh, run openEMS preprocessing, and return a setup report."""
     sim_path = os.path.abspath(sim_path)
@@ -320,6 +451,7 @@ def validate(project, sim_path):
         detail = text.strip() or f"openEMS exited with code {proc.returncode}"
         raise RuntimeError(detail)
     ports = len(project.ports)
+    lines.append(_cell_size_line(project))
     lines.append(
         f"S-parameter sweep: {ports} port excitation(s), "
         f"up to {project.sim.nr_ts} timesteps each"

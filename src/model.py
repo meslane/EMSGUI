@@ -2,9 +2,9 @@
 
 import json
 import math
+import re
 from dataclasses import asdict, dataclass, field
 
-C0 = 299792458.0
 PROJECT_VERSION = 1
 SOLID_KINDS = ("box", "cylinder", "sphere")
 DISPLAY_KINDS = ("solid", "wireframe")
@@ -12,14 +12,46 @@ DISPLAY_KINDS = ("solid", "wireframe")
 
 @dataclass
 class Material:
-    """A metal or dielectric used by solids and ports."""
+    """A PEC or isotropic material used by solids and ports."""
 
     name: str
     kind: str
     epsilon: float = 1.0
+    mue: float = 1.0
+    kappa: float = 0.0
+    sigma: float = 0.0
     color: str = "#8ab4d4"
     transparency: float = 0.45
     display: str = "solid"
+
+
+def pec_material():
+    """Return the built-in PEC material."""
+    return Material("PEC", "PEC", color="#c4a35a")
+
+
+def material_kind(kind):
+    """Return PEC or material, mapping older metal and dielectric kinds."""
+    if str(kind).strip() in ("PEC", "pec", "metal"):
+        return "PEC"
+    return "material"
+
+
+def ensure_pec(materials):
+    """Keep one immutable PEC material at the front of the list."""
+    pec = None
+    kept = []
+    for material in materials:
+        material.kind = material_kind(material.kind)
+        if material.kind == "PEC" or material.name == "PEC":
+            if pec is None:
+                pec = pec_material()
+                pec.color = material.color
+                pec.transparency = material.transparency
+                pec.display = material.display
+            continue
+        kept.append(material)
+    return [pec or pec_material()] + kept
 
 
 @dataclass
@@ -35,6 +67,7 @@ class Solid:  # pylint: disable=too-many-instance-attributes
     center: list = field(default_factory=lambda: [0.0, 0.0, 0.0])
     radius: float = 1.0
     visible: bool = True
+    params: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -43,7 +76,6 @@ class Port:  # pylint: disable=too-many-instance-attributes
 
     name: str
     number: int
-    metal: str
     start: list
     stop: list
     prop_dir: str = "x"
@@ -53,6 +85,9 @@ class Port:  # pylint: disable=too-many-instance-attributes
     feed_r: float = 50.0
     priority: int = 10
     visible: bool = True
+    params: dict = field(default_factory=dict)
+    show_prop_arrow: bool = True
+    show_exc_arrows: bool = True
 
 
 @dataclass
@@ -88,6 +123,7 @@ class Project:
     grid_visible: bool = True
     grid_spacing: float = 5.0
     grid_plane: str = "xy"
+    variables: dict = field(default_factory=dict)
 
 
 def unique_name(names, prefix):
@@ -99,6 +135,191 @@ def unique_name(names, prefix):
     while f"{prefix}{index}" in used:
         index += 1
     return f"{prefix}{index}"
+
+
+_NUMBER = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+
+
+class _GeomParser:
+    """Parse a geometry expression of numbers, variables, and + - * /."""
+
+    def __init__(self, text, variables):
+        self.text = str(text).strip()
+        self.variables = variables
+        self.i = 0
+        self.used = False
+
+    def _skip(self):
+        """Advance past whitespace."""
+        while self.i < len(self.text) and self.text[self.i].isspace():
+            self.i += 1
+
+    def _peek(self):
+        """Return the next non-space character, or an empty string."""
+        self._skip()
+        if self.i >= len(self.text):
+            return ""
+        return self.text[self.i]
+
+    def expr(self):
+        """Parse addition and subtraction."""
+        value = self.term()
+        while self._peek() in ("+", "-"):
+            op = self.text[self.i]
+            self.i += 1
+            rhs = self.term()
+            value = value + rhs if op == "+" else value - rhs
+        return value
+
+    def term(self):
+        """Parse multiplication and division."""
+        value = self.unary()
+        while self._peek() in ("*", "/"):
+            op = self.text[self.i]
+            self.i += 1
+            rhs = self.unary()
+            if op == "*":
+                value *= rhs
+            elif rhs == 0:
+                raise ValueError("division by zero")
+            else:
+                value /= rhs
+        return value
+
+    def unary(self):
+        """Parse a leading plus or minus."""
+        sign = 1.0
+        while self._peek() in ("+", "-"):
+            if self.text[self.i] == "-":
+                sign = -sign
+            self.i += 1
+        return sign * self.atom()
+
+    def atom(self):
+        """Parse a number, variable, or parenthesized expression."""
+        ch = self._peek()
+        if ch == "(":
+            self.i += 1
+            value = self.expr()
+            if self._peek() != ")":
+                raise ValueError("missing closing parenthesis")
+            self.i += 1
+            return value
+        match = _NUMBER.match(self.text, self.i)
+        if match:
+            self.i = match.end()
+            return float(match.group())
+        if ch.isalpha() or ch == "_":
+            start = self.i
+            self.i += 1
+            while self.i < len(self.text) and (
+                self.text[self.i].isalnum() or self.text[self.i] == "_"
+            ):
+                self.i += 1
+            name = self.text[start : self.i]
+            if name not in self.variables:
+                raise ValueError(f"unknown design variable: {name}")
+            self.used = True
+            return float(self.variables[name])
+        raise ValueError(f"invalid geometry value: {self.text or '(empty)'}")
+
+    def finish(self):
+        """Raise if any input remains after the expression."""
+        if self._peek():
+            raise ValueError(f"invalid geometry value: {self.text}")
+
+
+def _eval_geom(text, variables):
+    """Return a geometry expression value and whether it used a variable."""
+    parser = _GeomParser(text, variables)
+    if not parser.text:
+        raise ValueError("invalid geometry value: (empty)")
+    value = parser.expr()
+    parser.finish()
+    return value, parser.used
+
+
+def eval_geom(text, variables):
+    """Return the numeric value of a geometry expression."""
+    return _eval_geom(text, variables)[0]
+
+
+def set_geom(obj, key, text, variables):
+    """Evaluate a geometry field and remember a variable expression."""
+    value, used = _eval_geom(text, variables)
+    if used:
+        obj.params[key] = str(text).strip()
+    else:
+        obj.params.pop(key, None)
+    return value
+
+
+def _geom(obj, key, fallback, variables):
+    """Return a bound geometry value, or the stored fallback."""
+    if key in obj.params:
+        return eval_geom(obj.params[key], variables)
+    return fallback
+
+
+def _cylinder_axis(start, stop):
+    """Return the axis index of a cylinder, defaulting to z."""
+    delta = [abs(stop[i] - start[i]) for i in range(3)]
+    if max(delta) == 0:
+        return 2
+    return delta.index(max(delta))
+
+
+def resolve_geometry(project):
+    """Rewrite solid and port coordinates from design-variable bindings."""
+    variables = project.variables
+    for solid in project.solids:
+        if solid.kind == "sphere":
+            solid.center = [
+                _geom(solid, f"origin_{axis}", solid.center[i], variables)
+                for i, axis in enumerate("xyz")
+            ]
+            solid.radius = _geom(solid, "radius", solid.radius, variables)
+        elif solid.kind == "cylinder":
+            axis = _cylinder_axis(solid.start, solid.stop)
+            origin = [
+                _geom(solid, f"origin_{name}", solid.start[i], variables)
+                for i, name in enumerate("xyz")
+            ]
+            height = _geom(
+                solid, "height", solid.stop[axis] - solid.start[axis], variables
+            )
+            diameter = _geom(solid, "diameter", 2 * solid.radius, variables)
+            solid.start = origin
+            solid.stop = list(origin)
+            solid.stop[axis] = origin[axis] + height
+            solid.radius = diameter / 2
+        else:
+            start = [
+                _geom(solid, f"origin_{axis}", solid.start[i], variables)
+                for i, axis in enumerate("xyz")
+            ]
+            size = [
+                _geom(
+                    solid,
+                    f"size_{axis}",
+                    solid.stop[i] - solid.start[i],
+                    variables,
+                )
+                for i, axis in enumerate("xyz")
+            ]
+            solid.start = start
+            solid.stop = [start[i] + size[i] for i in range(3)]
+    for port in project.ports:
+        start = [
+            _geom(port, f"origin_{axis}", port.start[i], variables)
+            for i, axis in enumerate("xyz")
+        ]
+        size = [
+            _geom(port, f"size_{axis}", port.stop[i] - port.start[i], variables)
+            for i, axis in enumerate("xyz")
+        ]
+        port.start = start
+        port.stop = [start[i] + size[i] for i in range(3)]
 
 
 def solid_bounds(solid):
@@ -127,62 +348,13 @@ def solid_bounds(solid):
     return [low[i] - pad[i] for i in range(3)], [high[i] + pad[i] for i in range(3)]
 
 
-def default_microstrip():
-    """Return a two-port 50 ohm microstrip the user can edit."""
-    height = 1.524
-    width = 3.4
-    eps = 3.38
-    unit = 1e-3
-    f0 = 2.5e9
-    fc = 2.5e9
-    mesh_res = C0 / ((f0 + fc) * eps**0.5) / unit / 20
+def blank_project():
+    """Return an empty project with the built-in PEC material."""
     return Project(
-        materials=[
-            Material("PEC", "metal", color="#c4a35a"),
-            Material("Substrate", "dielectric", eps, color="#6aa84f"),
-            Material("Air", "dielectric", 1.0, color="#9ad0f5"),
-        ],
-        solids=[
-            Solid("Ground", "PEC", [-22.0, -8.0, 0.0], [22.0, 8.0, 0.0], 10, "box"),
-            Solid(
-                "Substrate",
-                "Substrate",
-                [-22.0, -8.0, 0.0],
-                [22.0, 8.0, height],
-                0,
-                "box",
-            ),
-            Solid(
-                "Trace",
-                "PEC",
-                [-8.0, -width / 2, height],
-                [8.0, width / 2, height],
-                10,
-                "box",
-            ),
-        ],
-        ports=[
-            Port(
-                "Port 1",
-                1,
-                "PEC",
-                [-18.0, -width / 2, height],
-                [-8.0, width / 2, 0.0],
-                excite=-1.0,
-                meas_shift=4.0,
-                feed_r=50.0,
-            ),
-            Port(
-                "Port 2",
-                2,
-                "PEC",
-                [18.0, -width / 2, height],
-                [8.0, width / 2, 0.0],
-                meas_shift=4.0,
-                feed_r=50.0,
-            ),
-        ],
-        sim=SimSettings(unit=unit, f0=f0, fc=fc, mesh_res=mesh_res),
+        materials=[pec_material()],
+        solids=[],
+        ports=[],
+        sim=SimSettings(),
     )
 
 
@@ -191,6 +363,28 @@ def project_to_dict(project):
     data = asdict(project)
     data["version"] = PROJECT_VERSION
     return data
+
+
+def _material_from_dict(data):
+    """Build a Material from saved JSON, filling defaults for older files."""
+    kind = material_kind(data.get("kind", "material"))
+    if kind == "PEC" or data.get("name") == "PEC":
+        material = pec_material()
+        material.color = data.get("color", material.color)
+        material.transparency = float(data.get("transparency", material.transparency))
+        material.display = data.get("display", material.display)
+        return material
+    return Material(
+        name=data["name"],
+        kind="material",
+        epsilon=float(data.get("epsilon", 1.0)),
+        mue=float(data.get("mue", 1.0)),
+        kappa=float(data.get("kappa", 0.0)),
+        sigma=float(data.get("sigma", 0.0)),
+        color=data.get("color", "#8ab4d4"),
+        transparency=float(data.get("transparency", 0.45)),
+        display=data.get("display", "solid"),
+    )
 
 
 def _solid_from_dict(data):
@@ -205,6 +399,7 @@ def _solid_from_dict(data):
         center=list(data.get("center", [0.0, 0.0, 0.0])),
         radius=float(data.get("radius", 1.0)),
         visible=bool(data.get("visible", True)),
+        params=dict(data.get("params", {})),
     )
 
 
@@ -214,24 +409,25 @@ def project_from_dict(data):
     if version != PROJECT_VERSION:
         raise ValueError(f"unsupported project version: {version}")
     sim = data["sim"]
+    pec_names = {
+        item["name"]
+        for item in data["materials"]
+        if material_kind(item.get("kind", "material")) == "PEC"
+        or item.get("name") == "PEC"
+    }
+    solids = [_solid_from_dict(item) for item in data["solids"]]
+    for solid in solids:
+        if solid.material in pec_names:
+            solid.material = "PEC"
     return Project(
-        materials=[
-            Material(
-                item["name"],
-                item["kind"],
-                float(item.get("epsilon", 1.0)),
-                item.get("color", "#8ab4d4"),
-                float(item.get("transparency", 0.45)),
-                item.get("display", "solid"),
-            )
-            for item in data["materials"]
-        ],
-        solids=[_solid_from_dict(item) for item in data["solids"]],
+        materials=ensure_pec(
+            [_material_from_dict(item) for item in data["materials"]]
+        ),
+        solids=solids,
         ports=[
             Port(
                 item["name"],
                 int(item["number"]),
-                item["metal"],
                 list(item["start"]),
                 list(item["stop"]),
                 item.get("prop_dir", "x"),
@@ -241,6 +437,9 @@ def project_from_dict(data):
                 float(item.get("feed_r", 50.0)),
                 int(item.get("priority", 10)),
                 bool(item.get("visible", True)),
+                dict(item.get("params", {})),
+                bool(item.get("show_prop_arrow", True)),
+                bool(item.get("show_exc_arrows", True)),
             )
             for item in data["ports"]
         ],
@@ -261,6 +460,10 @@ def project_from_dict(data):
         grid_visible=bool(data.get("grid_visible", True)),
         grid_spacing=float(data.get("grid_spacing", 5.0)),
         grid_plane=str(data.get("grid_plane", "xy")),
+        variables={
+            str(name): float(value)
+            for name, value in data.get("variables", {}).items()
+        },
     )
 
 
@@ -274,4 +477,6 @@ def save_project(project, path):
 def load_project(path):
     """Read a project from a JSON file."""
     with open(path, encoding="utf-8") as handle:
-        return project_from_dict(json.load(handle))
+        project = project_from_dict(json.load(handle))
+    resolve_geometry(project)
+    return project
