@@ -1,4 +1,4 @@
-"""Desktop shell: model tree, 3D view, properties, and S-parameter results."""
+"""Desktop shell: model tree, 3D view, properties, and S-parameter plots."""
 
 # PySide6 exposes Qt classes from extension modules that pylint cannot inspect.
 # pylint: disable=no-name-in-module
@@ -8,20 +8,25 @@ import tempfile
 
 import numpy as np
 import pyvista as pv
+import vtk
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
+    QFileDialog,
     QFormLayout,
-    QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
-    QPushButton,
     QSplitter,
+    QTabWidget,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -29,14 +34,89 @@ from PySide6.QtWidgets import (
 )
 from pyvistaqt import QtInteractor
 
-from model import default_microstrip
-from openems_bridge import simulate
+from model import (
+    DISPLAY_KINDS,
+    SOLID_KINDS,
+    Material,
+    Solid,
+    default_microstrip,
+    load_project,
+    save_project,
+    unique_name,
+)
+from openems_bridge import axis_limits, save_touchstone, simulate, validate
 
-SOLID_COLORS = {
-    "Ground": "#c4a35a",
-    "Substrate": "#6aa84f",
-    "Trace": "#d9822b",
+SIM_TIPS = {
+    "f0": "Center frequency of the Gaussian excitation, in hertz.",
+    "fc": (
+        "20 dB half-bandwidth of the Gaussian excitation, in hertz. "
+        "The pulse covers about f0-fc to f0+fc."
+    ),
+    "mesh_res": (
+        "Maximum mesh cell size, in drawing units (millimetres). "
+        "Smaller values make a finer mesh."
+    ),
+    "nr_ts": (
+        "Maximum number of FDTD timesteps. "
+        "The run can stop earlier if end_criteria is reached."
+    ),
+    "end_criteria": (
+        "Stop when leftover field energy has decayed to this fraction "
+        "of its peak, for example 1e-3."
+    ),
+    "ref_impedance": (
+        "Reference impedance in ohms used when converting port voltages "
+        "to S-parameters."
+    ),
+    "type": "Boundary condition on this domain face: PEC, PMC, MUR, or PML_8.",
+    "pad": (
+        "Clearance from the geometry bounding box to this domain face, "
+        "in millimetres."
+    ),
 }
+
+FACE_NAMES = ("xmin", "xmax", "ymin", "ymax", "zmin", "zmax")
+BC_TYPES = ("PEC", "PMC", "MUR", "PML_8")
+BC_COLORS = {"PEC": "#e0c36a", "PMC": "#c77dff", "MUR": "#7dcea0"}
+JSON_FILTER = "EMSGUI project (*.json)"
+PLOT_FORMATS = ("Magnitude (dB)", "Phase", "Smith chart")
+
+
+def _smith_circle(axis, center, radius):
+    """Draw the part of a Smith-chart circle that lies inside the unit circle."""
+    theta = np.linspace(0.0, 2.0 * np.pi, 361)
+    xs = center[0] + radius * np.cos(theta)
+    ys = center[1] + radius * np.sin(theta)
+    outside = xs * xs + ys * ys > 1.0001
+    xs[outside] = np.nan
+    ys[outside] = np.nan
+    axis.plot(xs, ys, color="#bbbbbb", linewidth=0.7)
+
+
+def _smith_grid(axis):
+    """Draw a unit-circle Smith chart grid."""
+    theta = np.linspace(0.0, 2.0 * np.pi, 361)
+    axis.plot(np.cos(theta), np.sin(theta), color="#666666", linewidth=1.0)
+    axis.axhline(0.0, color="#666666", linewidth=0.8)
+    for resistance in (0.0, 0.5, 1.0, 2.0, 5.0):
+        _smith_circle(
+            axis, (resistance / (resistance + 1.0), 0.0), 1.0 / (resistance + 1.0)
+        )
+    for reactance in (0.5, 1.0, 2.0, 5.0):
+        for sign in (1.0, -1.0):
+            value = sign * reactance
+            _smith_circle(axis, (1.0, 1.0 / value), 1.0 / abs(value))
+    axis.set_aspect("equal")
+    axis.set_xlabel("Re(S)")
+    axis.set_ylabel("Im(S)")
+
+
+def _cylinder_axis(start, stop):
+    """Return the axis index of a cylinder, defaulting to z."""
+    delta = [abs(stop[i] - start[i]) for i in range(3)]
+    if max(delta) == 0:
+        return 2
+    return delta.index(max(delta))
 
 
 def _display_box(start, stop):
@@ -49,6 +129,47 @@ def _display_box(start, stop):
     return pv.Cube(
         center=center, x_length=size[0], y_length=size[1], z_length=size[2]
     )
+
+
+def _display_solid(solid):
+    """Return a PyVista mesh for a box, cylinder, or sphere."""
+    if solid.kind == "sphere":
+        return pv.Sphere(radius=max(solid.radius, 0.05), center=solid.center)
+    if solid.kind == "cylinder":
+        start = np.array(solid.start, dtype=float)
+        stop = np.array(solid.stop, dtype=float)
+        axis = stop - start
+        height = float(np.linalg.norm(axis))
+        if height == 0:
+            return pv.Sphere(radius=max(solid.radius, 0.05), center=start)
+        return pv.Cylinder(
+            center=0.5 * (start + stop),
+            direction=axis,
+            radius=solid.radius,
+            height=height,
+        )
+    return _display_box(solid.start, solid.stop)
+
+
+def _boundary_face(low, high, index, div=8):
+    """Return a wireframe grid for one domain face."""
+    axis, side = divmod(index, 2)
+    const = low[axis] if side == 0 else high[axis]
+    free = [i for i in range(3) if i != axis]
+    ua = np.linspace(low[free[0]], high[free[0]], div)
+    ub = np.linspace(low[free[1]], high[free[1]], div)
+    grid = np.zeros((div, div, 3))
+    grid[..., axis] = const
+    grid[..., free[0]] = ua[:, None]
+    grid[..., free[1]] = ub[None, :]
+    return pv.StructuredGrid(grid[..., 0], grid[..., 1], grid[..., 2])
+
+
+def _bc_color(name):
+    """Return a display color for a boundary-condition name."""
+    if str(name).startswith("PML"):
+        return "#5dade2"
+    return BC_COLORS.get(name, "#d0d7e2")
 
 
 class SimWorker(QThread):
@@ -77,28 +198,67 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("EMSGUI")
         self.resize(1280, 800)
         self.project = default_microstrip()
         self.worker = None
         self.fields = {}
+        self.result = None
+        self.path = None
+        self.dirty = False
+        self._updating = False
+        self._camera_ready = False
+        self._fit_view = True
+        self._pick_items = {}
+        self._press_pos = None
         self._build_ui()
         self._fill_tree()
         self._refresh_view()
         self.tree.setCurrentItem(self.tree.topLevelItem(0).child(1).child(2))
+        self._update_title()
+
+    def _build_menus(self):
+        """Create the File, Simulation, and Modeler menus."""
+        bar = self.menuBar()
+        file_menu = bar.addMenu("File")
+        file_menu.addAction("New", self._new)
+        file_menu.addAction("Open", self._open)
+        file_menu.addAction("Save", self._save)
+        file_menu.addAction("Save As", self._save_as)
+        file_menu.addAction("Save Results", self._save_results)
+
+        sim_menu = bar.addMenu("Simulation")
+        self.validate_action = sim_menu.addAction("Validate", self._validate)
+        self.run_action = sim_menu.addAction("Run simulation", self._run)
+
+        model_menu = bar.addMenu("Modeler")
+        model_menu.addAction("Add Box", self._add_box)
+        model_menu.addAction("Add Cylinder", self._add_cylinder)
+        model_menu.addAction("Add Sphere", self._add_sphere)
+        model_menu.addAction("Add Material", self._add_material)
+        model_menu.addSeparator()
+        model_menu.addAction("Duplicate", self._duplicate)
+        model_menu.addAction("Delete", self._delete)
+        model_menu.addSeparator()
+        model_menu.addAction("Unite", self._unite)
+        model_menu.addAction("Subtract", self._subtract)
+        model_menu.addSeparator()
+        model_menu.addAction("Hide", self._hide)
+        model_menu.addAction("Show", self._show)
 
     def _build_ui(self):
-        """Create the toolbar, tree, viewport, properties, log, and plot."""
-        run_btn = QPushButton("Run simulation")
-        run_btn.clicked.connect(self._run)
-        self.run_btn = run_btn
+        """Create the menu bar, model tab, and plot tab."""
+        self._build_menus()
 
         self.tree = QTreeWidget()
         self.tree.setHeaderLabel("Project")
+        self.tree.setSelectionMode(QTreeWidget.SelectionMode.ExtendedSelection)
         self.tree.currentItemChanged.connect(self._on_select)
+        self.tree.itemChanged.connect(self._on_tree_item)
 
         self.plotter = QtInteractor(self)
         self.plotter.set_background("#1e2430")
+        self.plotter.iren.add_observer("LeftButtonPressEvent", self._view_press)
+        self.plotter.iren.add_observer("LeftButtonReleaseEvent", self._view_release)
 
         self.prop_box = QWidget()
         self.prop_form = QFormLayout(self.prop_box)
@@ -107,7 +267,34 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self.log.setReadOnly(True)
         self.figure = Figure(figsize=(5, 3), tight_layout=True)
         self.canvas = FigureCanvasQTAgg(self.figure)
+        self.traces = QListWidget()
+        self.traces.itemChanged.connect(self._redraw_plot)
+        self.plot_format = QComboBox()
+        self.plot_format.addItems(PLOT_FORMATS)
+        self.plot_format.currentTextChanged.connect(self._redraw_plot)
 
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._model_page(), "Model")
+        self.tabs.addTab(self._plot_page(), "Plots")
+        self.tabs.currentChanged.connect(self._on_tab)
+
+        wrap = QWidget()
+        layout = QVBoxLayout(wrap)
+        layout.addWidget(self.tabs)
+        self.setCentralWidget(wrap)
+        self.setStyleSheet(
+            "QMainWindow, QWidget { background: #2b313c; color: #e8edf4; }"
+            "QTreeWidget, QPlainTextEdit, QLineEdit, QListWidget, QComboBox {"
+            " background: #1e2430; color: #e8edf4; }"
+            "QMenuBar, QMenu { background: #1e2430; color: #e8edf4; }"
+            "QMenuBar::item:selected, QMenu::item:selected {"
+            " background: #3d6f8f; }"
+            "QTabBar::tab { background: #1e2430; padding: 6px 14px; }"
+            "QTabBar::tab:selected { background: #3d6f8f; }"
+        )
+
+    def _model_page(self):
+        """Build the tree, viewport, properties, and log page."""
         left = QWidget()
         left_layout = QVBoxLayout(left)
         left_layout.addWidget(QLabel("Model"))
@@ -126,34 +313,61 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         center.setStretchFactor(1, 1)
         center.setSizes([220, 760, 280])
 
-        bottom = QSplitter(Qt.Orientation.Horizontal)
-        bottom.addWidget(self.log)
-        bottom.addWidget(self.canvas)
-        bottom.setSizes([500, 700])
+        model = QSplitter(Qt.Orientation.Vertical)
+        model.addWidget(center)
+        model.addWidget(self.log)
+        model.setSizes([620, 160])
+        return model
 
-        root = QSplitter(Qt.Orientation.Vertical)
-        root.addWidget(center)
-        root.addWidget(bottom)
-        root.setSizes([560, 220])
+    def _plot_page(self):
+        """Build the trace picker and S-parameter plot page."""
+        plot_side = QWidget()
+        plot_side_layout = QVBoxLayout(plot_side)
+        plot_side_layout.addWidget(QLabel("Format"))
+        plot_side_layout.addWidget(self.plot_format)
+        plot_side_layout.addWidget(QLabel("Traces"))
+        plot_side_layout.addWidget(self.traces)
+        plots = QSplitter(Qt.Orientation.Horizontal)
+        plots.addWidget(plot_side)
+        plots.addWidget(self.canvas)
+        plots.setSizes([220, 980])
+        return plots
 
-        wrap = QWidget()
-        layout = QVBoxLayout(wrap)
-        toolbar = QHBoxLayout()
-        toolbar.addWidget(run_btn)
-        toolbar.addStretch()
-        layout.addLayout(toolbar)
-        layout.addWidget(root)
-        self.setCentralWidget(wrap)
-        self.setStyleSheet(
-            "QMainWindow, QWidget { background: #2b313c; color: #e8edf4; }"
-            "QTreeWidget, QPlainTextEdit, QLineEdit { background: #1e2430; color: #e8edf4; }"
-            "QPushButton { background: #3d6f8f; padding: 6px 12px; }"
-        )
+    def _update_title(self):
+        """Show the current file name and unsaved-change mark."""
+        name = os.path.basename(self.path) if self.path else "untitled"
+        mark = "*" if self.dirty else ""
+        self.setWindowTitle(f"EMSGUI - {name}{mark}")
+
+    def _mark_dirty(self):
+        """Record that the project has unsaved edits."""
+        self.dirty = True
+        self._update_title()
+
+    def _check_item(self, item, visible):
+        """Make a tree item checkable and set its visibility box."""
+        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+        state = Qt.CheckState.Checked if visible else Qt.CheckState.Unchecked
+        item.setCheckState(0, state)
+
+    def _check_group(self, item, flags):
+        """Set a group checkbox from the visibility of its children."""
+        self._check_item(item, all(flags) if flags else True)
+        if flags and any(flags) and not all(flags):
+            item.setCheckState(0, Qt.CheckState.PartiallyChecked)
 
     def _fill_tree(self):
         """Rebuild the project tree from the current model."""
+        self._updating = True
+        try:
+            self._rebuild_tree()
+        finally:
+            self._updating = False
+
+    def _rebuild_tree(self):
+        """Fill tree items for the current project."""
         self.tree.clear()
-        root = QTreeWidgetItem(["Microstrip"])
+        root = QTreeWidgetItem(["Project"])
         mats = QTreeWidgetItem(["Materials"])
         for i, material in enumerate(self.project.materials):
             item = QTreeWidgetItem([material.name])
@@ -163,19 +377,57 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         for i, solid in enumerate(self.project.solids):
             item = QTreeWidgetItem([solid.name])
             item.setData(0, Qt.ItemDataRole.UserRole, ("solid", i))
+            self._check_item(item, solid.visible)
             solids.addChild(item)
+        self._check_group(solids, [solid.visible for solid in self.project.solids])
         ports = QTreeWidgetItem(["Ports"])
         for i, port in enumerate(self.project.ports):
             item = QTreeWidgetItem([port.name])
             item.setData(0, Qt.ItemDataRole.UserRole, ("port", i))
+            self._check_item(item, port.visible)
             ports.addChild(item)
+        self._check_group(ports, [port.visible for port in self.project.ports])
+        bounds = QTreeWidgetItem(["Boundaries"])
+        bounds.setData(0, Qt.ItemDataRole.UserRole, ("boundaries", 0))
+        faces = self.project.sim.face_visible
+        for i, name in enumerate(FACE_NAMES):
+            item = QTreeWidgetItem([f"{name} ({self.project.sim.boundaries[i]})"])
+            item.setData(0, Qt.ItemDataRole.UserRole, ("boundary", i))
+            self._check_item(item, faces[i])
+            bounds.addChild(item)
+        self._check_group(bounds, faces)
         sim = QTreeWidgetItem(["Simulation"])
         sim.setData(0, Qt.ItemDataRole.UserRole, ("sim", 0))
         results = QTreeWidgetItem(["Results"])
         results.setData(0, Qt.ItemDataRole.UserRole, ("results", 0))
-        root.addChildren([mats, solids, ports, sim, results])
+        root.addChildren([mats, solids, ports, bounds, sim, results])
         self.tree.addTopLevelItem(root)
         self.tree.expandAll()
+
+    def _select_item(self, kind, index):
+        """Select a tree item by stored kind and index."""
+        root = self.tree.topLevelItem(0)
+        if root is None:
+            return
+        for group in range(root.childCount()):
+            parent = root.child(group)
+            for row in range(parent.childCount()):
+                item = parent.child(row)
+                if item.data(0, Qt.ItemDataRole.UserRole) == (kind, index):
+                    self._activate_item(item)
+                    return
+            if parent.data(0, Qt.ItemDataRole.UserRole) == (kind, index):
+                self._activate_item(parent)
+                return
+
+    def _activate_item(self, item):
+        """Make one tree item the exclusive current selection."""
+        same = self.tree.currentItem() is item
+        self.tree.clearSelection()
+        item.setSelected(True)
+        self.tree.setCurrentItem(item)
+        if same:
+            self._refresh_view()
 
     def _clear_form(self):
         """Remove all property editor rows."""
@@ -183,46 +435,84 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             self.prop_form.removeRow(0)
         self.fields = {}
 
+    def _set_tip(self, widget, label):
+        """Attach a simulation-setup tooltip to a property row."""
+        tip = SIM_TIPS.get(label)
+        if tip is None and label.endswith("_pad"):
+            tip = SIM_TIPS["pad"]
+        if not tip:
+            return
+        widget.setToolTip(tip)
+        row_label = self.prop_form.labelForField(widget)
+        if row_label is not None:
+            row_label.setToolTip(tip)
+
     def _add_field(self, label, value):
         """Add one editable property field."""
         edit = QLineEdit(str(value))
         edit.editingFinished.connect(self._apply_fields)
         self.prop_form.addRow(label, edit)
         self.fields[label] = edit
+        self._set_tip(edit, label)
+
+    def _add_choice(self, label, value, choices, editable=True):
+        """Add a drop-down property field."""
+        combo = QComboBox()
+        combo.setEditable(editable)
+        combo.addItems([str(choice) for choice in choices])
+        combo.setCurrentText(str(value))
+        combo.currentTextChanged.connect(self._apply_fields)
+        self.prop_form.addRow(label, combo)
+        self.fields[label] = combo
+        self._set_tip(combo, label)
 
     def _on_select(self, current, _previous):
         """Show properties for the selected tree item and refresh the view."""
-        self._clear_form()
-        if current is None:
-            return
-        data = current.data(0, Qt.ItemDataRole.UserRole)
-        if not data:
+        self._updating = True
+        try:
+            self._clear_form()
+            if current is None:
+                return
+            data = current.data(0, Qt.ItemDataRole.UserRole)
+            if not data:
+                self._refresh_view()
+                return
+            self._show_item(data)
             self._refresh_view()
-            return
+        finally:
+            self._updating = False
+
+    def _show_item(self, data):
+        """Fill the property form for one tree item."""
         kind, index = data
         if kind == "material":
             material = self.project.materials[index]
             self._add_field("name", material.name)
             self._add_field("kind", material.kind)
             self._add_field("epsilon", material.epsilon)
+            self._add_field("color", material.color)
+            self._add_field("transparency", material.transparency)
+            self._add_choice("display", material.display, DISPLAY_KINDS, editable=False)
         elif kind == "solid":
-            solid = self.project.solids[index]
-            self._add_field("name", solid.name)
-            self._add_field("material", solid.material)
-            self._add_box_fields(solid.start, solid.stop)
-            self._add_field("priority", solid.priority)
+            self._show_solid(self.project.solids[index])
         elif kind == "port":
             port = self.project.ports[index]
             self._add_field("name", port.name)
             self._add_field("number", port.number)
             self._add_field("metal", port.metal)
-            self._add_box_fields(port.start, port.stop)
+            self._add_rect_fields(port.start, port.stop)
             self._add_field("prop_dir", port.prop_dir)
             self._add_field("exc_dir", port.exc_dir)
             self._add_field("excite", port.excite)
             self._add_field("feed_shift", port.feed_shift)
             self._add_field("meas_shift", port.meas_shift)
             self._add_field("feed_r", port.feed_r)
+        elif kind == "boundaries":
+            for i, name in enumerate(FACE_NAMES):
+                self._add_field(f"{name}_pad", self.project.sim.pads[i])
+        elif kind == "boundary":
+            self._add_choice("type", self.project.sim.boundaries[index], BC_TYPES)
+            self._add_field("pad", self.project.sim.pads[index])
         elif kind == "sim":
             sim = self.project.sim
             self._add_field("f0", sim.f0)
@@ -230,24 +520,65 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             self._add_field("mesh_res", sim.mesh_res)
             self._add_field("nr_ts", sim.nr_ts)
             self._add_field("end_criteria", sim.end_criteria)
-            self._add_field("pad", sim.pad)
             self._add_field("ref_impedance", sim.ref_impedance)
-            self._add_field("boundaries", ",".join(sim.boundaries))
-        self._refresh_view()
+        elif kind == "results":
+            self.tabs.setCurrentIndex(1)
 
-    def _add_box_fields(self, start, stop):
-        """Add start/stop coordinate fields."""
-        for axis, value in zip("xyz", start):
-            self._add_field(f"start_{axis}", value)
-        for axis, value in zip("xyz", stop):
-            self._add_field(f"stop_{axis}", value)
+    def _show_solid(self, solid):
+        """Fill the property form for one solid."""
+        names = [material.name for material in self.project.materials]
+        self._add_field("name", solid.name)
+        self._add_choice("kind", solid.kind, SOLID_KINDS, editable=False)
+        self._add_choice("material", solid.material, names, editable=False)
+        if solid.kind == "sphere":
+            self._add_xyz("origin", solid.center)
+            self._add_field("radius", solid.radius)
+        elif solid.kind == "cylinder":
+            self._add_cylinder_fields(solid)
+        else:
+            self._add_rect_fields(solid.start, solid.stop)
+        self._add_field("priority", solid.priority)
+
+    def _add_rect_fields(self, start, stop):
+        """Add origin and size fields for a rectangular box."""
+        self._add_xyz("origin", start)
+        self._add_xyz("size", [stop[i] - start[i] for i in range(3)])
+
+    def _add_cylinder_fields(self, solid):
+        """Add origin, axis, diameter, and height fields for a cylinder."""
+        axis = _cylinder_axis(solid.start, solid.stop)
+        self._add_xyz("origin", solid.start)
+        self._add_choice("axis", "xyz"[axis], ("x", "y", "z"), editable=False)
+        self._add_field("diameter", 2 * solid.radius)
+        self._add_field("height", solid.stop[axis] - solid.start[axis])
+
+    def _add_xyz(self, prefix, values):
+        """Add x/y/z fields for one coordinate triple."""
+        for axis, value in zip("xyz", values):
+            self._add_field(f"{prefix}_{axis}", value)
 
     def _text(self, label):
         """Return the current text of a property field."""
-        return self.fields[label].text().strip()
+        widget = self.fields[label]
+        if isinstance(widget, QComboBox):
+            return widget.currentText().strip()
+        return widget.text().strip()
+
+    def _xyz(self, prefix):
+        """Return one coordinate triple from the property form."""
+        return [float(self._text(f"{prefix}_{axis}")) for axis in "xyz"]
+
+    def _pad(self, label):
+        """Return a non-negative padding value from a property field."""
+        pad = float(self._text(label))
+        if pad < 0:
+            raise ValueError("pad must be >= 0")
+        return pad
 
     def _apply_fields(self):
         """Write property editor values back into the project."""
+        if self._updating:
+            return
         current = self.tree.currentItem()
         if current is None:
             return
@@ -256,73 +587,689 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             return
         kind, index = data
         try:
-            if kind == "material":
-                material = self.project.materials[index]
-                material.name = self._text("name")
-                material.kind = self._text("kind")
-                material.epsilon = float(self._text("epsilon"))
-            elif kind == "solid":
-                solid = self.project.solids[index]
-                solid.name = self._text("name")
-                solid.material = self._text("material")
-                solid.start = [float(self._text(f"start_{a}")) for a in "xyz"]
-                solid.stop = [float(self._text(f"stop_{a}")) for a in "xyz"]
-                solid.priority = int(self._text("priority"))
-                current.setText(0, solid.name)
-            elif kind == "port":
-                port = self.project.ports[index]
-                port.name = self._text("name")
-                port.number = int(self._text("number"))
-                port.metal = self._text("metal")
-                port.start = [float(self._text(f"start_{a}")) for a in "xyz"]
-                port.stop = [float(self._text(f"stop_{a}")) for a in "xyz"]
-                port.prop_dir = self._text("prop_dir")
-                port.exc_dir = self._text("exc_dir")
-                port.excite = float(self._text("excite"))
-                port.feed_shift = float(self._text("feed_shift"))
-                port.meas_shift = float(self._text("meas_shift"))
-                port.feed_r = float(self._text("feed_r"))
-                current.setText(0, port.name)
-            elif kind == "sim":
-                sim = self.project.sim
-                sim.f0 = float(self._text("f0"))
-                sim.fc = float(self._text("fc"))
-                sim.mesh_res = float(self._text("mesh_res"))
-                sim.nr_ts = int(float(self._text("nr_ts")))
-                sim.end_criteria = float(self._text("end_criteria"))
-                sim.pad = float(self._text("pad"))
-                sim.ref_impedance = float(self._text("ref_impedance"))
-                sim.boundaries = [p.strip() for p in self._text("boundaries").split(",")]
+            rebuild = self._write_fields(kind, index, current)
         except ValueError as exc:
             QMessageBox.warning(self, "Invalid value", str(exc))
             return
+        self._mark_dirty()
+        if rebuild:
+            self._on_select(current, None)
+            return
         self._refresh_view()
 
+    def _write_fields(self, kind, index, current):
+        """Apply the property form to the selected object."""
+        if kind == "material":
+            self._apply_material(index, current)
+        elif kind == "solid":
+            return self._apply_solid(index, current)
+        elif kind == "port":
+            self._apply_port(index, current)
+        else:
+            self._apply_setup(kind, index, current)
+        return False
+
+    def _apply_material(self, index, current):
+        """Write material property values back into the project."""
+        material = self.project.materials[index]
+        old = material.name
+        material.name = self._text("name")
+        material.kind = self._text("kind")
+        material.epsilon = float(self._text("epsilon"))
+        color = self._text("color")
+        if not QColor(color).isValid():
+            raise ValueError("color must be a valid color, for example #c4a35a")
+        transparency = float(self._text("transparency"))
+        if transparency < 0 or transparency > 1:
+            raise ValueError("transparency must be between 0 and 1")
+        display = self._text("display")
+        if display not in DISPLAY_KINDS:
+            raise ValueError("display must be solid or wireframe")
+        material.color = color
+        material.transparency = transparency
+        material.display = display
+        if material.name != old:
+            for solid in self.project.solids:
+                if solid.material == old:
+                    solid.material = material.name
+            for port in self.project.ports:
+                if port.metal == old:
+                    port.metal = material.name
+        current.setText(0, material.name)
+
+    def _apply_solid(self, index, current):
+        """Write solid property values back into the project."""
+        solid = self.project.solids[index]
+        kind = self._text("kind")
+        if kind not in SOLID_KINDS:
+            raise ValueError("kind must be box, cylinder, or sphere")
+        material = self._text("material")
+        if material not in [item.name for item in self.project.materials]:
+            raise ValueError("unknown material")
+        solid.name = self._text("name")
+        solid.material = material
+        solid.priority = int(self._text("priority"))
+        current.setText(0, solid.name)
+        if kind != solid.kind:
+            solid.kind = kind
+            return True
+        if kind == "sphere":
+            solid.center = self._xyz("origin")
+            solid.radius = float(self._text("radius"))
+        elif kind == "cylinder":
+            self._apply_cylinder(solid)
+        else:
+            solid.start, solid.stop = self._rect_from_fields()
+        if kind in ("cylinder", "sphere") and solid.radius <= 0:
+            raise ValueError("radius must be > 0")
+        return False
+
+    def _rect_from_fields(self):
+        """Return box start/stop from origin and size fields."""
+        origin = self._xyz("origin")
+        size = self._xyz("size")
+        return origin, [origin[i] + size[i] for i in range(3)]
+
+    def _apply_cylinder(self, solid):
+        """Write cylinder origin, axis, diameter, and height into the solid."""
+        axis_name = self._text("axis")
+        if axis_name not in "xyz":
+            raise ValueError("axis must be x, y, or z")
+        diameter = float(self._text("diameter"))
+        height = float(self._text("height"))
+        if diameter <= 0:
+            raise ValueError("diameter must be > 0")
+        if height == 0:
+            raise ValueError("height must be nonzero")
+        origin = self._xyz("origin")
+        axis = "xyz".index(axis_name)
+        solid.start = origin
+        solid.stop = list(origin)
+        solid.stop[axis] = origin[axis] + height
+        solid.radius = diameter / 2
+
+    def _apply_port(self, index, current):
+        """Write port property values back into the project."""
+        port = self.project.ports[index]
+        port.name = self._text("name")
+        port.number = int(self._text("number"))
+        port.metal = self._text("metal")
+        port.start, port.stop = self._rect_from_fields()
+        port.prop_dir = self._text("prop_dir")
+        port.exc_dir = self._text("exc_dir")
+        port.excite = float(self._text("excite"))
+        port.feed_shift = float(self._text("feed_shift"))
+        port.meas_shift = float(self._text("meas_shift"))
+        port.feed_r = float(self._text("feed_r"))
+        current.setText(0, port.name)
+
+    def _apply_setup(self, kind, index, current):
+        """Write boundary or simulation property values back into the project."""
+        if kind == "boundaries":
+            self.project.sim.pads = [self._pad(f"{name}_pad") for name in FACE_NAMES]
+        elif kind == "boundary":
+            self.project.sim.boundaries[index] = self._text("type")
+            self.project.sim.pads[index] = self._pad("pad")
+            current.setText(
+                0, f"{FACE_NAMES[index]} ({self.project.sim.boundaries[index]})"
+            )
+        elif kind == "sim":
+            sim = self.project.sim
+            sim.f0 = float(self._text("f0"))
+            sim.fc = float(self._text("fc"))
+            sim.mesh_res = float(self._text("mesh_res"))
+            sim.nr_ts = int(float(self._text("nr_ts")))
+            sim.end_criteria = float(self._text("end_criteria"))
+            sim.ref_impedance = float(self._text("ref_impedance"))
+
+    def _selected_solids(self):
+        """Return selected solids as (index, solid) pairs in tree order."""
+        found = []
+        for item in self.tree.selectedItems():
+            data = item.data(0, Qt.ItemDataRole.UserRole)
+            if data and data[0] == "solid":
+                found.append((data[1], self.project.solids[data[1]]))
+        found.sort(key=lambda pair: pair[0])
+        return found
+
+    def _default_material(self):
+        """Return the first material name, creating PEC if the list is empty."""
+        if not self.project.materials:
+            self.project.materials.append(Material("PEC", "metal", color="#c4a35a"))
+        return self.project.materials[0].name
+
+    def _material_named(self, name):
+        """Return the named material, or a default display material."""
+        for material in self.project.materials:
+            if material.name == name:
+                return material
+        return Material(name, "dielectric")
+
+    def _add_solid(self, kind):
+        """Append a new solid of the given kind and select it."""
+        self._apply_fields()
+        prefix = kind.capitalize()
+        name = unique_name([solid.name for solid in self.project.solids], prefix)
+        material = self._default_material()
+        if kind == "sphere":
+            solid = Solid(
+                name, material, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0, kind,
+                [0.0, 0.0, 0.0], 0.5,
+            )
+        elif kind == "cylinder":
+            solid = Solid(
+                name, material, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0, kind,
+                [0.0, 0.0, 0.0], 0.5,
+            )
+        else:
+            solid = Solid(name, material, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], 0, kind)
+        self.project.solids.append(solid)
+        self._mark_dirty()
+        self._fill_tree()
+        self._select_item("solid", len(self.project.solids) - 1)
+        self.log.appendPlainText(f"Added {solid.name}.")
+
+    def _add_box(self):
+        """Add a default box solid."""
+        self._add_solid("box")
+
+    def _add_cylinder(self):
+        """Add a default cylinder solid."""
+        self._add_solid("cylinder")
+
+    def _add_sphere(self):
+        """Add a default sphere solid."""
+        self._add_solid("sphere")
+
+    def _add_material(self):
+        """Add a dielectric material and select it."""
+        self._apply_fields()
+        name = unique_name(
+            [material.name for material in self.project.materials], "Material"
+        )
+        self.project.materials.append(Material(name, "dielectric", 1.0))
+        self._mark_dirty()
+        self._fill_tree()
+        self._select_item("material", len(self.project.materials) - 1)
+        self.log.appendPlainText(f"Added material {name}.")
+
+    def _duplicate(self):
+        """Copy the selected solid under a new unique name."""
+        self._apply_fields()
+        selected = self._selected_solids()
+        if len(selected) != 1:
+            QMessageBox.warning(self, "Duplicate", "Select one solid to duplicate.")
+            return
+        solid = selected[0][1]
+        name = unique_name(
+            [item.name for item in self.project.solids], f"{solid.name}_copy"
+        )
+        copied = Solid(
+            name,
+            solid.material,
+            list(solid.start),
+            list(solid.stop),
+            solid.priority,
+            solid.kind,
+            list(solid.center),
+            solid.radius,
+            solid.visible,
+        )
+        self.project.solids.append(copied)
+        self._mark_dirty()
+        self._fill_tree()
+        self._select_item("solid", len(self.project.solids) - 1)
+        self.log.appendPlainText(f"Duplicated {solid.name} as {name}.")
+
+    def _delete(self):
+        """Delete the selected solids or the selected material."""
+        self._apply_fields()
+        selected = self._selected_solids()
+        if selected:
+            for index, _solid in reversed(selected):
+                del self.project.solids[index]
+            self._mark_dirty()
+            self._fill_tree()
+            self._refresh_view()
+            self.log.appendPlainText(f"Deleted {len(selected)} solid(s).")
+            return
+        current = self.tree.currentItem()
+        data = current.data(0, Qt.ItemDataRole.UserRole) if current else None
+        if not data or data[0] != "material":
+            QMessageBox.warning(self, "Delete", "Select a solid or material to delete.")
+            return
+        material = self.project.materials[data[1]]
+        used = any(solid.material == material.name for solid in self.project.solids)
+        used = used or any(port.metal == material.name for port in self.project.ports)
+        if used:
+            QMessageBox.warning(
+                self, "Delete", f"{material.name} is still used by a solid or port."
+            )
+            return
+        del self.project.materials[data[1]]
+        self._mark_dirty()
+        self._fill_tree()
+        self._refresh_view()
+        self.log.appendPlainText(f"Deleted material {material.name}.")
+
+    def _unite(self):
+        """Assign selected solids the first selected material."""
+        self._apply_fields()
+        selected = self._selected_solids()
+        if len(selected) < 2:
+            QMessageBox.warning(self, "Unite", "Select at least two solids to unite.")
+            return
+        material = selected[0][1].material
+        for _index, solid in selected:
+            solid.material = material
+        self._mark_dirty()
+        self._refresh_view()
+        names = ", ".join(solid.name for _index, solid in selected)
+        self.log.appendPlainText(f"United {names} as {material}.")
+
+    def _subtract(self):
+        """Raise cutter priorities so they override the first selected solid."""
+        self._apply_fields()
+        selected = self._selected_solids()
+        if len(selected) < 2:
+            QMessageBox.warning(
+                self, "Subtract", "Select a blank solid and at least one cutter."
+            )
+            return
+        blank = selected[0][1]
+        cutters = selected[1:]
+        for _index, cutter in cutters:
+            cutter.priority = blank.priority + 1
+        self._mark_dirty()
+        self._refresh_view()
+        names = ", ".join(cutter.name for _index, cutter in cutters)
+        self.log.appendPlainText(
+            f"Subtracted {names} from {blank.name} by raising cutter priority."
+        )
+
+    def _set_item_visible(self, item, visible):
+        """Write visibility for a solid, port, or boundary tree item."""
+        data = item.data(0, Qt.ItemDataRole.UserRole)
+        if not data:
+            if item.text(0) == "Solids":
+                for solid in self.project.solids:
+                    solid.visible = visible
+                return True
+            if item.text(0) == "Ports":
+                for port in self.project.ports:
+                    port.visible = visible
+                return True
+            return False
+        kind, index = data
+        if kind == "solid":
+            self.project.solids[index].visible = visible
+        elif kind == "port":
+            self.project.ports[index].visible = visible
+        elif kind == "boundary":
+            self.project.sim.face_visible[index] = visible
+        elif kind == "boundaries":
+            self.project.sim.face_visible = [visible] * 6
+        else:
+            return False
+        return True
+
+    def _sync_checks(self):
+        """Refresh tree checkboxes from the current visibility flags."""
+        self._updating = True
+        try:
+            root = self.tree.topLevelItem(0)
+            solids, ports, bounds = root.child(1), root.child(2), root.child(3)
+            for i, solid in enumerate(self.project.solids):
+                self._check_item(solids.child(i), solid.visible)
+            self._check_group(solids, [solid.visible for solid in self.project.solids])
+            for i, port in enumerate(self.project.ports):
+                self._check_item(ports.child(i), port.visible)
+            self._check_group(ports, [port.visible for port in self.project.ports])
+            faces = self.project.sim.face_visible
+            for i, visible in enumerate(faces):
+                self._check_item(bounds.child(i), visible)
+            self._check_group(bounds, faces)
+        finally:
+            self._updating = False
+
+    def _on_tree_item(self, item, _column):
+        """Apply a tree checkbox change to the 3D view."""
+        if self._updating:
+            return
+        if not (item.flags() & Qt.ItemFlag.ItemIsUserCheckable):
+            return
+        if item.checkState(0) == Qt.CheckState.PartiallyChecked:
+            return
+        visible = item.checkState(0) == Qt.CheckState.Checked
+        if not self._set_item_visible(item, visible):
+            return
+        self._sync_checks()
+        self._mark_dirty()
+        self._refresh_view()
+
+    def _set_selected_visible(self, visible):
+        """Hide or show the selected solids, ports, and boundaries."""
+        items = self.tree.selectedItems()
+        changed = False
+        for item in items:
+            changed = self._set_item_visible(item, visible) or changed
+        if not changed:
+            QMessageBox.warning(
+                self, "Visibility", "Select a solid, port, or boundary."
+            )
+            return
+        self._sync_checks()
+        self._mark_dirty()
+        self._refresh_view()
+
+    def _hide(self):
+        """Hide the selected model objects."""
+        self._set_selected_visible(False)
+
+    def _show(self):
+        """Show the selected model objects."""
+        self._set_selected_visible(True)
+
     def _refresh_view(self):
-        """Redraw solids and ports in the 3D viewport."""
+        """Redraw solids, ports, and boundary faces in the 3D viewport."""
+        reset = self._fit_view or not self._camera_ready
+        camera = None if reset else list(self.plotter.camera_position)
+        selected = {index for index, _solid in self._selected_solids()}
         current = self.tree.currentItem()
         data = current.data(0, Qt.ItemDataRole.UserRole) if current else None
         self.plotter.clear()
+        self._pick_items = {}
         for i, solid in enumerate(self.project.solids):
-            opacity = 0.95 if data == ("solid", i) else 0.55
-            color = SOLID_COLORS.get(solid.name, "#8ab4d4")
-            self.plotter.add_mesh(
-                _display_box(solid.start, solid.stop),
-                color=color,
+            if not solid.visible:
+                continue
+            material = self._material_named(solid.material)
+            opacity = 1.0 - material.transparency
+            if i in selected:
+                opacity = min(1.0, opacity + 0.25)
+            actor = self.plotter.add_mesh(
+                _display_solid(solid),
+                color=material.color,
                 opacity=opacity,
+                style="wireframe" if material.display == "wireframe" else "surface",
                 show_edges=True,
+                reset_camera=False,
             )
+            self._pick_items[actor.GetAddressAsString("")] = ("solid", i)
         for i, port in enumerate(self.project.ports):
+            if not port.visible:
+                continue
             color = "#e85d4c" if port.excite else "#4c8fe8"
             width = 4 if data == ("port", i) else 2
-            self.plotter.add_mesh(
+            actor = self.plotter.add_mesh(
                 _display_box(port.start, port.stop),
                 color=color,
                 style="wireframe",
                 line_width=width,
+                reset_camera=False,
             )
+            self._pick_items[actor.GetAddressAsString("")] = ("port", i)
+        low, high = axis_limits(self.project)
+        for i, name in enumerate(self.project.sim.boundaries):
+            if not self.project.sim.face_visible[i]:
+                continue
+            face_selected = data in (("boundary", i), ("boundaries", 0))
+            actor = self.plotter.add_mesh(
+                _boundary_face(low, high, i),
+                color="#ffffff" if data == ("boundary", i) else _bc_color(name),
+                style="wireframe",
+                line_width=3 if face_selected else 1.5,
+                lighting=False,
+                reset_camera=False,
+            )
+            self._pick_items[actor.GetAddressAsString("")] = ("boundary", i)
         self.plotter.add_axes()
-        self.plotter.reset_camera()
+        if reset:
+            self.plotter.reset_camera()
+            self._camera_ready = True
+            self._fit_view = False
+        else:
+            self.plotter.camera_position = camera
+
+    def _view_press(self, *_args):
+        """Record the left-button press position in the 3D view."""
+        self._press_pos = self.plotter.iren.get_event_position()
+
+    def _view_release(self, *_args):
+        """Select the clicked model object when the pointer barely moved."""
+        start = self._press_pos
+        self._press_pos = None
+        if start is None:
+            return
+        pos = self.plotter.iren.get_event_position()
+        if (pos[0] - start[0]) ** 2 + (pos[1] - start[1]) ** 2 > 25:
+            return
+        picker = vtk.vtkCellPicker()
+        picker.SetTolerance(0.025)
+        picker.Pick(pos[0], pos[1], 0, self.plotter.renderer)
+        actor = picker.GetActor()
+        item = None
+        if actor is not None:
+            item = self._pick_items.get(actor.GetAddressAsString(""))
+        if item is None:
+            self._deselect()
+            return
+        self._select_item(*item)
+
+    def _deselect(self):
+        """Clear the selected object after a click outside the model."""
+        if self.tree.currentItem() is None and not self.tree.selectedItems():
+            return
+        self._updating = True
+        try:
+            self.tree.clearSelection()
+            self.tree.setCurrentItem(None)
+            self._clear_form()
+        finally:
+            self._updating = False
+        self._refresh_view()
+
+    def _fill_plot_list(self):
+        """Populate the plot-tab trace list from the latest result."""
+        self.traces.blockSignals(True)
+        self.traces.clear()
+        if self.result:
+            for name in self.result["s_db"]:
+                item = QListWidgetItem(name)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Checked)
+                self.traces.addItem(item)
+        self.traces.blockSignals(False)
+
+    def _checked_traces(self):
+        """Return the names of traces selected on the Plots tab."""
+        names = []
+        for i in range(self.traces.count()):
+            item = self.traces.item(i)
+            if item.checkState() == Qt.CheckState.Checked:
+                names.append(item.text())
+        return names
+
+    def _redraw_plot(self):
+        """Draw the checked S-parameter traces in the selected format."""
+        self.figure.clear()
+        axis = self.figure.add_subplot(111)
+        plot_format = self.plot_format.currentText()
+        if plot_format == "Smith chart":
+            self._draw_smith(axis)
+        else:
+            self._draw_cartesian(axis, plot_format)
+        self.canvas.draw()
+
+    def _draw_cartesian(self, axis, plot_format):
+        """Draw magnitude or phase versus frequency."""
+        if self.result:
+            freq = self.result["freq"] / 1e9
+            for name in self._checked_traces():
+                if plot_format == "Phase" and "s" in self.result:
+                    values = np.unwrap(np.angle(self.result["s"][name])) * 180 / np.pi
+                else:
+                    values = self.result["s_db"][name]
+                axis.plot(freq, values, label=name)
+            if axis.lines:
+                axis.legend()
+        axis.set_xlabel("Frequency (GHz)")
+        axis.set_ylabel("Phase (deg)" if plot_format == "Phase" else "Magnitude (dB)")
+        axis.grid(True)
+
+    def _draw_smith(self, axis):
+        """Draw the checked traces on a Smith chart."""
+        _smith_grid(axis)
+        limit = 1.05
+        if self.result and "s" in self.result:
+            for name in self._checked_traces():
+                values = self.result["s"][name]
+                axis.plot(np.real(values), np.imag(values), label=name)
+                limit = max(limit, float(np.max(np.abs(values))) + 0.05)
+            if axis.lines:
+                axis.legend()
+        axis.set_xlim(-limit, limit)
+        axis.set_ylim(-limit, limit)
+
+    def _on_tab(self, index):
+        """Redraw the 3D view when returning to the model tab."""
+        if index == 0:
+            self.plotter.render()
+
+    def _confirm_discard(self):
+        """Ask to save unsaved changes. Return False if the user cancels."""
+        if not self.dirty:
+            return True
+        answer = QMessageBox.question(
+            self,
+            "Unsaved changes",
+            "Save changes before continuing?",
+            QMessageBox.StandardButton.Save
+            | QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel,
+        )
+        if answer == QMessageBox.StandardButton.Cancel:
+            return False
+        if answer == QMessageBox.StandardButton.Save:
+            return self._save()
+        return True
+
+    def _replace_project(self, project, path):
+        """Show a newly created or loaded project."""
+        self.project = project
+        self.path = path
+        self.dirty = False
+        self.result = None
+        self._fit_view = True
+        self._fill_tree()
+        self._fill_plot_list()
+        self._redraw_plot()
+        if self.project.solids:
+            self._select_item("solid", 0)
+        else:
+            self._refresh_view()
+        self._update_title()
+
+    def _new(self):
+        """Start a new default microstrip project."""
+        if not self._confirm_discard():
+            return
+        self._replace_project(default_microstrip(), None)
+        self.log.appendPlainText("New project.")
+
+    def _open(self):
+        """Load a project from a JSON file."""
+        if not self._confirm_discard():
+            return
+        path, _filter = QFileDialog.getOpenFileName(
+            self, "Open project", "", JSON_FILTER
+        )
+        if not path:
+            return
+        try:
+            project = load_project(path)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            QMessageBox.critical(self, "Open failed", str(exc))
+            return
+        self._replace_project(project, path)
+        self.log.appendPlainText(f"Opened {path}.")
+
+    def _save(self):
+        """Save the project to the current path, or ask for a path."""
+        self._apply_fields()
+        if not self.path:
+            return self._save_as()
+        return self._write_project(self.path)
+
+    def _save_as(self):
+        """Save the project to a chosen JSON file."""
+        self._apply_fields()
+        path, _filter = QFileDialog.getSaveFileName(
+            self, "Save project", self.path or "project.json", JSON_FILTER
+        )
+        if not path:
+            return False
+        if not path.lower().endswith(".json"):
+            path += ".json"
+        return self._write_project(path)
+
+    def _write_project(self, path):
+        """Write the current project and clear the dirty flag."""
+        try:
+            save_project(self.project, path)
+        except OSError as exc:
+            QMessageBox.critical(self, "Save failed", str(exc))
+            return False
+        self.path = path
+        self.dirty = False
+        self._update_title()
+        self.log.appendPlainText(f"Saved {path}.")
+        return True
+
+    def _save_results(self):
+        """Save the latest S-parameters as a Touchstone file."""
+        if not self.result or "s" not in self.result:
+            QMessageBox.warning(
+                self, "Save Results", "Run a simulation before saving results."
+            )
+            return
+        count = len(self.project.ports)
+        suffix = f".s{count}p"
+        path, _filter = QFileDialog.getSaveFileName(
+            self,
+            "Save Touchstone results",
+            f"results{suffix}",
+            f"Touchstone (*{suffix})",
+        )
+        if not path:
+            return
+        if not path.lower().endswith(suffix):
+            path += suffix
+        try:
+            save_touchstone(
+                path, self.result, self.project.ports, self.project.sim.ref_impedance
+            )
+        except (OSError, ValueError, KeyError) as exc:
+            QMessageBox.critical(self, "Save Results failed", str(exc))
+            return
+        self.log.appendPlainText(f"Saved Touchstone results to {path}.")
+
+    def _validate(self):
+        """Run openEMS preprocessing and report mesh size, timestep, and warnings."""
+        if self.worker is not None and self.worker.isRunning():
+            return
+        self._apply_fields()
+        sim_path = os.path.join(tempfile.gettempdir(), "emsgui_validate")
+        self.validate_action.setEnabled(False)
+        try:
+            report = validate(self.project, sim_path)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            self.log.appendPlainText(f"Validation failed: {exc}")
+            QMessageBox.critical(self, "Validation failed", str(exc))
+            return
+        finally:
+            self.validate_action.setEnabled(True)
+        self.log.appendPlainText(report)
+        QMessageBox.information(self, "Validation", report)
 
     def _run(self):
         """Start the FDTD job on a worker thread."""
@@ -330,7 +1277,7 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             return
         self._apply_fields()
         sim_path = os.path.join(tempfile.gettempdir(), "emsgui_msl")
-        self.run_btn.setEnabled(False)
+        self.run_action.setEnabled(False)
         self.log.appendPlainText("Starting simulation...")
         self.worker = SimWorker(self.project, sim_path)
         self.worker.logged.connect(self.log.appendPlainText)
@@ -339,29 +1286,25 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self.worker.start()
 
     def _on_success(self, result):
-        """Plot S-parameters and re-enable Run."""
-        self.run_btn.setEnabled(True)
+        """Store S-parameters, open the plot tab, and re-enable Run."""
+        self.run_action.setEnabled(True)
         self.log.appendPlainText("Simulation finished.")
-        self.figure.clear()
-        axis = self.figure.add_subplot(111)
-        freq = result["freq"] / 1e9
-        axis.plot(freq, result["s11_db"], label="S11")
-        if "s21_db" in result:
-            axis.plot(freq, result["s21_db"], label="S21")
-        axis.set_xlabel("Frequency (GHz)")
-        axis.set_ylabel("Magnitude (dB)")
-        axis.grid(True)
-        axis.legend()
-        self.canvas.draw()
+        self.result = result
+        self._fill_plot_list()
+        self._redraw_plot()
+        self.tabs.setCurrentIndex(1)
 
     def _on_fail(self, message):
         """Show a simulation error and re-enable Run."""
-        self.run_btn.setEnabled(True)
+        self.run_action.setEnabled(True)
         self.log.appendPlainText(f"Simulation failed: {message}")
         QMessageBox.critical(self, "Simulation failed", message)
 
     def closeEvent(self, event):  # pylint: disable=invalid-name
-        """Close the VTK viewport with the window."""
+        """Prompt for unsaved changes, then close the VTK viewport."""
+        if not self._confirm_discard():
+            event.ignore()
+            return
         self.plotter.close()
         super().closeEvent(event)
 
