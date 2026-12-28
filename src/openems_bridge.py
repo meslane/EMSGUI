@@ -4,6 +4,7 @@ import os
 import subprocess
 
 import numpy as np
+import pyvista as pv
 
 # CSXCAD only searches for its DLLs when CSXCAD_INSTALL_PATH is set.
 if os.name == "nt" and not (
@@ -14,7 +15,16 @@ if os.name == "nt" and not (
 
 from CSXCAD import ContinuousStructure  # pylint: disable=wrong-import-position
 from openEMS import openEMS  # pylint: disable=wrong-import-position
-from model import solid_bounds
+from model import (
+    arc_axes,
+    arc_coords,
+    arc_outline,
+    each_solid,
+    point_in_arc,
+    solid_bounds,
+)
+
+SHEET = 0.05
 
 
 def _port_bounds(port):
@@ -24,12 +34,114 @@ def _port_bounds(port):
     return np.minimum(start, stop), np.maximum(start, stop)
 
 
+def _ready_mesh(mesh):
+    """Return a cleaned triangulated mesh with outward normals."""
+    if not isinstance(mesh, pv.PolyData):
+        mesh = mesh.extract_surface()
+    mesh = mesh.triangulate().clean()
+    return mesh.compute_normals(auto_orient_normals=True)
+
+
+def _inflate_sheet(low, high):
+    """Give a zero-thickness span a small volume for boolean cuts."""
+    for axis in range(3):
+        if high[axis] - low[axis] < 1e-9:
+            mid = 0.5 * (low[axis] + high[axis])
+            low[axis] = mid - 0.5 * SHEET
+            high[axis] = mid + 0.5 * SHEET
+    return low, high
+
+
+def _volume_box(solid):
+    """Return a closed box mesh, inflating sheets so they have volume."""
+    low, high = solid_bounds(solid)
+    low, high = _inflate_sheet(list(low), list(high))
+    return pv.Cube(bounds=(low[0], high[0], low[1], high[1], low[2], high[2]))
+
+
+def solid_cylinder_mesh(solid, resolution=100):
+    """Return a cylinder mesh, or a sphere when the height is zero."""
+    start = np.array(solid.start, dtype=float)
+    stop = np.array(solid.stop, dtype=float)
+    direction = stop - start
+    height = float(np.linalg.norm(direction))
+    if height == 0:
+        return pv.Sphere(radius=max(solid.radius, SHEET), center=start)
+    return pv.Cylinder(
+        center=0.5 * (start + stop),
+        direction=direction,
+        radius=solid.radius,
+        height=height,
+        resolution=resolution,
+    )
+
+
+def solid_arc_mesh(solid, height):
+    """Return an extruded arc mesh of the given height."""
+    points = np.array(arc_outline(solid), dtype=float)
+    count = len(points)
+    faces = np.concatenate(([count], np.arange(count)))
+    mesh = pv.PolyData(points, faces=faces)
+    axis = "xyz".index(solid.axis if solid.axis in "xyz" else "z")
+    vector = np.zeros(3)
+    vector[axis] = height
+    return mesh.extrude(vector, capping=True)
+
+
+def _volume_cylinder(solid):
+    """Return a closed cylinder mesh for boolean cuts."""
+    return solid_cylinder_mesh(solid, resolution=48)
+
+
+def _volume_arc(solid):
+    """Return a closed arc mesh, inflating sheets so they have volume."""
+    height = solid.thickness if abs(solid.thickness) >= 1e-9 else SHEET
+    return solid_arc_mesh(solid, height)
+
+
+def volume_mesh(solid):
+    """Return a closed triangle mesh for one primitive solid."""
+    if solid.kind == "sphere":
+        mesh = pv.Sphere(radius=max(solid.radius, SHEET), center=solid.center)
+    elif solid.kind == "arc":
+        mesh = _volume_arc(solid)
+    elif solid.kind == "cylinder":
+        mesh = _volume_cylinder(solid)
+    else:
+        mesh = _volume_box(solid)
+    return _ready_mesh(mesh)
+
+
+def remaining_mesh(solid):
+    """Return the blank mesh after subtracting every stored cut."""
+    mesh = volume_mesh(solid)
+    for cut in solid.cuts:
+        try:
+            mesh = _ready_mesh(mesh.boolean_difference(remaining_mesh(cut)))
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            raise ValueError(f"could not subtract {cut.name}") from exc
+        if mesh.n_points == 0 or mesh.n_cells == 0:
+            raise ValueError(f"{cut.name} removes all of {solid.name}")
+    return mesh
+
+
+def solid_extent(solid):
+    """Return axis-aligned bounds of a solid after its cuts."""
+    if not solid.cuts:
+        return solid_bounds(solid)
+    try:
+        bounds = remaining_mesh(solid).bounds
+    except ValueError:
+        return solid_bounds(solid)
+    return [bounds[0], bounds[2], bounds[4]], [bounds[1], bounds[3], bounds[5]]
+
+
 def axis_limits(project):
     """Return min/max coordinates covering all solids and ports, then padded."""
     lows = []
     highs = []
     for solid in project.solids:
-        low, high = solid_bounds(solid)
+        low, high = solid_extent(solid)
         lows.append(low)
         highs.append(high)
     for port in project.ports:
@@ -91,6 +203,14 @@ def _axis_aligned_cylinder(solid):
 
 def _solid_mesh_values(solid, ny):
     """Return mesh coordinates implied by one solid on axis ny."""
+    values = set()
+    for item in each_solid(solid):
+        values.update(_primitive_mesh_values(item, ny))
+    return values
+
+
+def _primitive_mesh_values(solid, ny):
+    """Return mesh coordinates implied by one uncut primitive on axis ny."""
     low, high = solid_bounds(solid)
     values = {low[ny], high[ny]}
     if solid.kind == "sphere":
@@ -108,6 +228,10 @@ def _solid_mesh_values(solid, ny):
         if axis is not None and ny != axis:
             center = 0.5 * (solid.start[ny] + solid.stop[ny])
             values.update((center - solid.radius, center + solid.radius))
+    elif solid.kind == "arc":
+        values.update(point[ny] for point in arc_outline(solid))
+        if ny == arc_axes(solid.axis)[2]:
+            values.add(solid.center[ny] + solid.thickness)
     else:
         values.add(solid.start[ny])
         values.add(solid.stop[ny])
@@ -138,7 +262,7 @@ def _build_mesh(fdtd, csx, project, props):
     for solid in project.solids:
         material = next(m for m in project.materials if m.name == solid.material)
         if material.kind != "PEC" and material.name != "Air":
-            substrate_top = max(substrate_top, solid_bounds(solid)[1][2])
+            substrate_top = max(substrate_top, solid_extent(solid)[1][2])
     if substrate_top > 0:
         mesh.AddLine("z", np.linspace(0.0, substrate_top, 5))
         mesh.AddLine("z", np.arange(substrate_top, high[2], project.sim.mesh_res))
@@ -150,12 +274,38 @@ def _build_mesh(fdtd, csx, project, props):
             mesh.AddLine(axis, [float(port.start[index]), float(port.stop[index])])
 
 
+def _add_polyhedron(prop, mesh, priority):
+    """Add a triangulated mesh to a CSXCAD property as a polyhedron."""
+    poly = prop.AddPolyhedron(priority=priority)
+    for point in mesh.points:
+        poly.AddVertex(float(point[0]), float(point[1]), float(point[2]))
+    for face in mesh.regular_faces:
+        poly.AddFace([int(index) for index in face])
+
+
 def _add_solid(prop, solid):
     """Add one GUI solid to a CSXCAD property."""
+    if solid.cuts:
+        _add_polyhedron(prop, remaining_mesh(solid), solid.priority)
+        return
     if solid.kind == "cylinder":
         prop.AddCylinder(solid.start, solid.stop, solid.radius, priority=solid.priority)
     elif solid.kind == "sphere":
         prop.AddSphere(solid.center, solid.radius, priority=solid.priority)
+    elif solid.kind == "arc":
+        elevation = solid.center[arc_axes(solid.axis)[2]]
+        if solid.thickness == 0:
+            prop.AddPolygon(
+                arc_coords(solid), solid.axis, elevation, priority=solid.priority
+            )
+        else:
+            prop.AddLinPoly(
+                arc_coords(solid),
+                solid.axis,
+                elevation,
+                solid.thickness,
+                priority=solid.priority,
+            )
     else:
         prop.AddBox(solid.start, solid.stop, priority=solid.priority)
 
@@ -261,11 +411,13 @@ def _pec_names(project):
     return {material.name for material in project.materials if material.kind == "PEC"}
 
 
-def _point_in_solid(solid, point):
-    """Return True if a point lies in or on a solid."""
+def _point_in_primitive(solid, point):
+    """Return True if a point lies in or on an uncut primitive."""
     if solid.kind == "sphere":
         delta = [point[i] - solid.center[i] for i in range(3)]
         return sum(value * value for value in delta) <= solid.radius**2 + 1e-12
+    if solid.kind == "arc":
+        return point_in_arc(solid, point)
     if solid.kind == "cylinder":
         start = np.array(solid.start, dtype=float)
         axis = np.array(solid.stop, dtype=float) - start
@@ -277,6 +429,13 @@ def _point_in_solid(solid, point):
         return float(np.linalg.norm(offset - frac * axis)) <= solid.radius + 1e-9
     low, high = solid_bounds(solid)
     return all(low[i] - 1e-9 <= point[i] <= high[i] + 1e-9 for i in range(3))
+
+
+def _point_in_solid(solid, point):
+    """Return True if a point lies in the solid after its cuts."""
+    if not _point_in_primitive(solid, point):
+        return False
+    return not any(_point_in_solid(cut, point) for cut in solid.cuts)
 
 
 def _pec_at(project, point):
@@ -330,7 +489,7 @@ def _plane_pec_area(project, port, axis, coord):
     for solid in project.solids:
         if solid.material not in pec:
             continue
-        bounds = solid_bounds(solid)
+        bounds = solid_extent(solid)
         if coord < bounds[0][axis] - 1e-9 or coord > bounds[1][axis] + 1e-9:
             continue
         if any(

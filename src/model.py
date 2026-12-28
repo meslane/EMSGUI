@@ -6,7 +6,7 @@ import re
 from dataclasses import asdict, dataclass, field
 
 PROJECT_VERSION = 1
-SOLID_KINDS = ("box", "cylinder", "sphere")
+SOLID_KINDS = ("box", "cylinder", "sphere", "arc")
 DISPLAY_KINDS = ("solid", "wireframe")
 
 
@@ -56,7 +56,7 @@ def ensure_pec(materials):
 
 @dataclass
 class Solid:  # pylint: disable=too-many-instance-attributes
-    """A box, cylinder, or sphere assigned to a material."""
+    """A box, cylinder, sphere, or arc assigned to a material."""
 
     name: str
     material: str
@@ -68,6 +68,12 @@ class Solid:  # pylint: disable=too-many-instance-attributes
     radius: float = 1.0
     visible: bool = True
     params: dict = field(default_factory=dict)
+    width: float = 1.0
+    start_angle: float = 0.0
+    sweep: float = 90.0
+    axis: str = "z"
+    thickness: float = 0.0
+    cuts: list = field(default_factory=list)
 
 
 @dataclass
@@ -124,6 +130,13 @@ class Project:
     grid_spacing: float = 5.0
     grid_plane: str = "xy"
     variables: dict = field(default_factory=dict)
+
+
+def each_solid(solid):
+    """Yield a solid and every nested cut stored on it."""
+    yield solid
+    for cut in solid.cuts:
+        yield from each_solid(cut)
 
 
 def unique_name(names, prefix):
@@ -269,46 +282,156 @@ def _cylinder_axis(start, stop):
     return delta.index(max(delta))
 
 
+def _arc_axis_name(axis):
+    """Return a valid arc axis name, defaulting to z."""
+    name = str(axis).strip().lower()
+    return name if name in "xyz" else "z"
+
+
+def arc_axes(axis):
+    """Return the in-plane axes and normal index for an arc."""
+    normal = "xyz".index(_arc_axis_name(axis))
+    return (normal + 1) % 3, (normal + 2) % 3, normal
+
+
+def check_arc(solid):
+    """Raise ValueError if an arc solid has invalid geometry."""
+    if str(solid.axis).strip().lower() not in "xyz":
+        raise ValueError("axis must be x, y, or z")
+    if solid.width <= 0:
+        raise ValueError("width must be > 0")
+    if solid.radius <= 0.5 * solid.width:
+        raise ValueError("radius must be greater than half the width")
+    if solid.sweep == 0 or abs(solid.sweep) > 360:
+        raise ValueError("sweep must be nonzero and at most 360 degrees")
+
+
+def _arc_angles(solid):
+    """Return sample angles in radians along the arc sweep."""
+    count = max(8, int(math.ceil(abs(solid.sweep) / 5.0)))
+    return [
+        math.radians(solid.start_angle + solid.sweep * index / count)
+        for index in range(count + 1)
+    ]
+
+
+def _arc_point(solid, radius, angle):
+    """Return one 3D point on an arc of the given radius and angle."""
+    across, along, normal = arc_axes(solid.axis)
+    point = [float(value) for value in solid.center]
+    point[across] = solid.center[across] + radius * math.cos(angle)
+    point[along] = solid.center[along] + radius * math.sin(angle)
+    point[normal] = solid.center[normal]
+    return point
+
+
+def arc_outline(solid):
+    """Return closed 3D outline points for an arc solid."""
+    inner = solid.radius - 0.5 * solid.width
+    outer = solid.radius + 0.5 * solid.width
+    angles = _arc_angles(solid)
+    points = [_arc_point(solid, outer, angle) for angle in angles]
+    points.extend(_arc_point(solid, inner, angle) for angle in reversed(angles))
+    return points
+
+
+def arc_coords(solid):
+    """Return CSXCAD polygon coordinates for an arc solid."""
+    across, along, _normal = arc_axes(solid.axis)
+    points = arc_outline(solid)
+    return [point[across] for point in points], [point[along] for point in points]
+
+
+def _on_sweep(angle, start, sweep):
+    """Return True if an angle lies on the directed sweep."""
+    if abs(sweep) >= 360:
+        return True
+    if sweep > 0:
+        return (angle - start) % 360 <= sweep + 1e-8
+    return (start - angle) % 360 <= -sweep + 1e-8
+
+
+def point_in_arc(solid, point):
+    """Return True if a point lies in or on an arc solid."""
+    across, along, normal = arc_axes(solid.axis)
+    height = point[normal] - solid.center[normal]
+    low, high = sorted((0.0, solid.thickness))
+    if solid.thickness == 0:
+        if abs(height) > 1e-9:
+            return False
+    elif height < low - 1e-9 or height > high + 1e-9:
+        return False
+    delta_u = point[across] - solid.center[across]
+    delta_v = point[along] - solid.center[along]
+    radius = math.hypot(delta_u, delta_v)
+    inner = solid.radius - 0.5 * solid.width
+    outer = solid.radius + 0.5 * solid.width
+    if radius < inner - 1e-9 or radius > outer + 1e-9:
+        return False
+    return _on_sweep(math.degrees(math.atan2(delta_v, delta_u)), solid.start_angle, solid.sweep)
+
+
+def _resolve_arc(solid, variables):
+    """Rewrite arc geometry from design-variable bindings."""
+    solid.center = [
+        _geom(solid, f"origin_{axis}", solid.center[i], variables)
+        for i, axis in enumerate("xyz")
+    ]
+    solid.radius = _geom(solid, "radius", solid.radius, variables)
+    solid.width = _geom(solid, "width", solid.width, variables)
+    solid.start_angle = _geom(solid, "start_angle", solid.start_angle, variables)
+    solid.sweep = _geom(solid, "sweep", solid.sweep, variables)
+    solid.thickness = _geom(solid, "thickness", solid.thickness, variables)
+
+
+def _resolve_solid(solid, variables):
+    """Rewrite one solid from design-variable bindings."""
+    if solid.kind == "sphere":
+        solid.center = [
+            _geom(solid, f"origin_{axis}", solid.center[i], variables)
+            for i, axis in enumerate("xyz")
+        ]
+        solid.radius = _geom(solid, "radius", solid.radius, variables)
+    elif solid.kind == "arc":
+        _resolve_arc(solid, variables)
+    elif solid.kind == "cylinder":
+        axis = _cylinder_axis(solid.start, solid.stop)
+        origin = [
+            _geom(solid, f"origin_{name}", solid.start[i], variables)
+            for i, name in enumerate("xyz")
+        ]
+        height = _geom(
+            solid, "height", solid.stop[axis] - solid.start[axis], variables
+        )
+        diameter = _geom(solid, "diameter", 2 * solid.radius, variables)
+        solid.start = origin
+        solid.stop = list(origin)
+        solid.stop[axis] = origin[axis] + height
+        solid.radius = diameter / 2
+    else:
+        start = [
+            _geom(solid, f"origin_{axis}", solid.start[i], variables)
+            for i, axis in enumerate("xyz")
+        ]
+        size = [
+            _geom(
+                solid,
+                f"size_{axis}",
+                solid.stop[i] - solid.start[i],
+                variables,
+            )
+            for i, axis in enumerate("xyz")
+        ]
+        solid.start = start
+        solid.stop = [start[i] + size[i] for i in range(3)]
+
+
 def resolve_geometry(project):
     """Rewrite solid and port coordinates from design-variable bindings."""
     variables = project.variables
     for solid in project.solids:
-        if solid.kind == "sphere":
-            solid.center = [
-                _geom(solid, f"origin_{axis}", solid.center[i], variables)
-                for i, axis in enumerate("xyz")
-            ]
-            solid.radius = _geom(solid, "radius", solid.radius, variables)
-        elif solid.kind == "cylinder":
-            axis = _cylinder_axis(solid.start, solid.stop)
-            origin = [
-                _geom(solid, f"origin_{name}", solid.start[i], variables)
-                for i, name in enumerate("xyz")
-            ]
-            height = _geom(
-                solid, "height", solid.stop[axis] - solid.start[axis], variables
-            )
-            diameter = _geom(solid, "diameter", 2 * solid.radius, variables)
-            solid.start = origin
-            solid.stop = list(origin)
-            solid.stop[axis] = origin[axis] + height
-            solid.radius = diameter / 2
-        else:
-            start = [
-                _geom(solid, f"origin_{axis}", solid.start[i], variables)
-                for i, axis in enumerate("xyz")
-            ]
-            size = [
-                _geom(
-                    solid,
-                    f"size_{axis}",
-                    solid.stop[i] - solid.start[i],
-                    variables,
-                )
-                for i, axis in enumerate("xyz")
-            ]
-            solid.start = start
-            solid.stop = [start[i] + size[i] for i in range(3)]
+        for item in each_solid(solid):
+            _resolve_solid(item, variables)
     for port in project.ports:
         start = [
             _geom(port, f"origin_{axis}", port.start[i], variables)
@@ -327,6 +450,14 @@ def solid_bounds(solid):
     if solid.kind == "sphere":
         low = [coord - solid.radius for coord in solid.center]
         high = [coord + solid.radius for coord in solid.center]
+        return low, high
+    if solid.kind == "arc":
+        points = arc_outline(solid)
+        low = [min(point[i] for point in points) for i in range(3)]
+        high = [max(point[i] for point in points) for i in range(3)]
+        normal = arc_axes(solid.axis)[2]
+        low[normal] = min(low[normal], low[normal] + solid.thickness)
+        high[normal] = max(high[normal], high[normal] + solid.thickness)
         return low, high
     start = [float(value) for value in solid.start]
     stop = [float(value) for value in solid.stop]
@@ -400,6 +531,12 @@ def _solid_from_dict(data):
         radius=float(data.get("radius", 1.0)),
         visible=bool(data.get("visible", True)),
         params=dict(data.get("params", {})),
+        width=float(data.get("width", 1.0)),
+        start_angle=float(data.get("start_angle", 0.0)),
+        sweep=float(data.get("sweep", 90.0)),
+        axis=_arc_axis_name(data.get("axis", "z")),
+        thickness=float(data.get("thickness", 0.0)),
+        cuts=[_solid_from_dict(item) for item in data.get("cuts", [])],
     )
 
 
@@ -417,8 +554,9 @@ def project_from_dict(data):
     }
     solids = [_solid_from_dict(item) for item in data["solids"]]
     for solid in solids:
-        if solid.material in pec_names:
-            solid.material = "PEC"
+        for item in each_solid(solid):
+            if item.material in pec_names:
+                item.material = "PEC"
     return Project(
         materials=ensure_pec(
             [_material_from_dict(item) for item in data["materials"]]

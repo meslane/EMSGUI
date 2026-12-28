@@ -1,0 +1,116 @@
+{
+  "materials": [
+    {
+      "name": "PEC",
+      "kind": "PEC",
+      "epsilon": 1.0,
+      "mue": 1.0,
+      "kappa": 0.0,
+      "sigma": 0.0,
+      "color": "#c4a35a",
+      "transparency": 0.45,
+      "display": "solid"
+    }
+  ],
+  "solids": [
+    {
+      "name": "Arc",
+      "material": "PEC",
+      "start": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "stop": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "priority": 0,
+      "kind": "arc",
+      "center": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "radius": 5.0,
+      "visible": true,
+      "params": {},
+      "width": 1.0,
+      "start_angle": 22.5,
+      "sweep": 315.0,
+      "axis": "z",
+      "thickness": 0.0
+    },
+    {
+      "name": "Box",
+      "material": "PEC",
+      "start": [
+        0.0,
+        0.0,
+        -0.5
+      ],
+      "stop": [
+        -10.0,
+        1.0,
+        0.5
+      ],
+      "priority": 1,
+      "kind": "box",
+      "center": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "radius": 1.0,
+      "visible": true,
+      "params": {},
+      "width": 1.0,
+      "start_angle": 0.0,
+      "sweep": 90.0,
+      "axis": "z",
+      "thickness": 0.0
+    }
+  ],
+  "ports": [],
+  "sim": {
+    "unit": 0.001,
+    "f0": 2500000000.0,
+    "fc": 2500000000.0,
+    "boundaries": [
+      "PML_8",
+      "PML_8",
+      "PML_8",
+      "PML_8",
+      "PEC",
+      "PML_8"
+    ],
+    "mesh_res": 1.6,
+    "feed_shift_scale": 2.0,
+    "nr_ts": 40000,
+    "end_criteria": 0.001,
+    "pads": [
+      16.0,
+      16.0,
+      16.0,
+      16.0,
+      0.0,
+      16.0
+    ],
+    "ref_impedance": 50.0,
+    "face_visible": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "axes_visible": true,
+  "grid_visible": true,
+  "grid_spacing": 5.0,
+  "grid_plane": "xy",
+  "variables": {},
+  "version": 1
+}

@@ -50,27 +50,34 @@ from model import (
     Port,
     Solid,
     blank_project,
+    each_solid,
     eval_geom,
     load_project,
     pec_material,
+    project_from_dict,
+    project_to_dict,
     resolve_geometry,
     save_project,
     set_geom,
-    solid_bounds,
     unique_name,
+    check_arc,
 )
 from openems_bridge import (
     msl_ends,
     axis_limits,
     network_checks,
+    remaining_mesh,
     save_touchstone,
     simulate,
+    solid_arc_mesh,
+    solid_cylinder_mesh,
+    solid_extent,
     validate,
 )
 
 PROP_TIPS = {
     "name": "Name shown in the project tree.",
-    "kind": "Primitive shape: box, cylinder, or sphere.",
+    "kind": "Primitive shape: box, cylinder, sphere, or arc.",
     "epsilon": "Relative permittivity.",
     "mue": "Relative permeability.",
     "kappa": "Electric conductivity in siemens per metre.",
@@ -82,17 +89,33 @@ PROP_TIPS = {
     "origin": (
         "Origin in millimetres, a design variable, or an expression "
         "with + - * / using variables and constants. Boxes and ports "
-        "use the start corner, spheres the center, cylinders the base."
+        "use the start corner, spheres and arcs the center, cylinders the base."
     ),
     "size": (
         "Extent from the origin along this axis, in millimetres, a "
         "design variable, or an expression. A size of 0 makes a sheet."
     ),
     "radius": (
-        "Sphere radius in millimetres, a design variable, or an "
-        "expression. Must be greater than 0."
+        "Sphere or arc centerline radius in millimetres, a design "
+        "variable, or an expression. Must be greater than 0."
     ),
-    "axis": "Cylinder axis: x, y, or z.",
+    "axis": (
+        "Axis: x, y, or z. A cylinder uses this as its length. "
+        "An arc uses this as its plane normal."
+    ),
+    "width": (
+        "Arc width in millimetres, a design variable, or an expression. "
+        "Must be greater than 0 and less than twice the radius."
+    ),
+    "start_angle": (
+        "Arc start angle in degrees. 0 follows the cyclic in-plane axis: "
+        "y for an x-normal arc, z for y, and x for z."
+    ),
+    "sweep": "Arc sweep in degrees, from -360 to 360 and not zero.",
+    "thickness": (
+        "Arc extrusion along the normal, in millimetres, a design variable, "
+        "or an expression. 0 makes a sheet."
+    ),
     "diameter": (
         "Cylinder diameter in millimetres, a design variable, or an "
         "expression. Must be greater than 0."
@@ -220,7 +243,7 @@ def _launch_end(project, port, prop, exc, trace):
     for solid in project.solids:
         if solid.material not in pec:
             continue
-        bounds = solid_bounds(solid)
+        bounds = solid_extent(solid)
         if trace < bounds[0][exc] - 1e-9 or trace > bounds[1][exc] + 1e-9:
             continue
         if bounds[1][width] < port_w0 - 1e-9 or bounds[0][width] > port_w1 + 1e-9:
@@ -335,24 +358,30 @@ def _display_box(start, stop):
     )
 
 
+def _view_mesh(solid):
+    """Return the mesh drawn for a solid, including any stored cuts."""
+    if solid.cuts:
+        return remaining_mesh(solid)
+    return _display_solid(solid)
+
+
 def _display_solid(solid):
-    """Return a PyVista mesh for a box, cylinder, or sphere."""
+    """Return a PyVista mesh for a box, cylinder, sphere, or arc."""
     if solid.kind == "sphere":
         return pv.Sphere(radius=max(solid.radius, 0.05), center=solid.center)
+    if solid.kind == "arc":
+        return _display_arc(solid)
     if solid.kind == "cylinder":
-        start = np.array(solid.start, dtype=float)
-        stop = np.array(solid.stop, dtype=float)
-        axis = stop - start
-        height = float(np.linalg.norm(axis))
-        if height == 0:
-            return pv.Sphere(radius=max(solid.radius, 0.05), center=start)
-        return pv.Cylinder(
-            center=0.5 * (start + stop),
-            direction=axis,
-            radius=solid.radius,
-            height=height,
-        )
+        return solid_cylinder_mesh(solid)
     return _display_box(solid.start, solid.stop)
+
+
+def _display_arc(solid):
+    """Return a PyVista mesh for an arc, giving sheets a small display height."""
+    height = solid.thickness
+    if abs(height) < 0.05:
+        height = 0.05 if height >= 0 else -0.05
+    return solid_arc_mesh(solid, height)
 
 
 def _boundary_face(low, high, index, div=8):
@@ -487,6 +516,12 @@ def _clone_solid(solid, name):
         solid.radius,
         solid.visible,
         dict(solid.params),
+        width=solid.width,
+        start_angle=solid.start_angle,
+        sweep=solid.sweep,
+        axis=solid.axis,
+        thickness=solid.thickness,
+        cuts=[_clone_solid(cut, cut.name) for cut in solid.cuts],
     )
 
 
@@ -657,6 +692,60 @@ class VariablesDialog(QDialog):
         return values
 
 
+class SubtractDialog(QDialog):
+    """Choose which selected solids are blanks and which are tools."""
+
+    def __init__(self, parent, selected):
+        super().__init__(parent)
+        self.selected = selected
+        self.roles = []
+        self.setWindowTitle("Subtract")
+        layout = QVBoxLayout(self)
+        layout.addWidget(
+            QLabel(
+                "Mark each solid as a blank or a tool. "
+                "Tool volume is removed from each blank."
+            )
+        )
+        form = QFormLayout()
+        for index, (_solid_index, solid) in enumerate(selected):
+            combo = QComboBox()
+            combo.addItems(["Blank", "Tool"])
+            combo.setCurrentText("Blank" if index == 0 else "Tool")
+            form.addRow(solid.name, combo)
+            self.roles.append(combo)
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _accept(self):
+        """Keep the dialog open until at least one blank and one tool are marked."""
+        try:
+            self.parts()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Subtract", str(exc))
+            return
+        self.accept()
+
+    def parts(self):
+        """Return the blank solids and tool solids chosen in the dialog."""
+        blanks = []
+        tools = []
+        for (_index, solid), combo in zip(self.selected, self.roles):
+            if combo.currentText() == "Blank":
+                blanks.append(solid)
+            else:
+                tools.append(solid)
+        if not blanks or not tools:
+            raise ValueError("Mark at least one blank and one tool.")
+        return blanks, tools
+
+
 class SimWorker(QThread):
     """Run openEMS off the GUI thread."""
 
@@ -697,6 +786,10 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self._press_pos = None
         self._grid_busy = False
         self._clipboard = None
+        self._undo_stack = []
+        self._redo_stack = []
+        self._history_tip = project_to_dict(self.project)
+        self._history_lock = False
         self._build_ui()
         self._fill_tree()
         self._refresh_view()
@@ -720,6 +813,7 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         model_menu.addAction("Add Box", self._add_box)
         model_menu.addAction("Add Cylinder", self._add_cylinder)
         model_menu.addAction("Add Sphere", self._add_sphere)
+        model_menu.addAction("Add Arc", self._add_arc)
         model_menu.addAction("Add MSL Port", self._add_port)
         model_menu.addAction("Add Material", self._add_material)
         model_menu.addAction("Design Variables", self._edit_variables)
@@ -728,6 +822,10 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         copy_action.setShortcut(QKeySequence.StandardKey.Copy)
         paste_action = model_menu.addAction("Paste", self._paste)
         paste_action.setShortcut(QKeySequence.StandardKey.Paste)
+        undo_action = model_menu.addAction("Undo", self._undo)
+        undo_action.setShortcut(QKeySequence.StandardKey.Undo)
+        redo_action = model_menu.addAction("Redo", self._redo)
+        redo_action.setShortcut(QKeySequence.StandardKey.Redo)
         model_menu.addAction("Duplicate", self._duplicate)
         model_menu.addAction("Delete", self._delete)
         model_menu.addSeparator()
@@ -747,6 +845,7 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self.tree.setHeaderLabel("Project")
         self.tree.setSelectionMode(QTreeWidget.SelectionMode.ExtendedSelection)
         self.tree.currentItemChanged.connect(self._on_select)
+        self.tree.itemSelectionChanged.connect(self._on_tree_selection)
         self.tree.itemChanged.connect(self._on_tree_item)
 
         self.plotter = QtInteractor(self)
@@ -843,6 +942,67 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         """Record that the project has unsaved edits."""
         self.dirty = True
         self._update_title()
+        self._commit_history()
+
+    def _commit_history(self):
+        """Push the previous project snapshot when the model actually changed."""
+        if self._history_lock:
+            return
+        snapshot = project_to_dict(self.project)
+        if snapshot == self._history_tip:
+            return
+        self._undo_stack.append(self._history_tip)
+        if len(self._undo_stack) > 100:
+            self._undo_stack.pop(0)
+        self._history_tip = snapshot
+        self._redo_stack.clear()
+
+    def _reset_history(self):
+        """Clear undo and redo after a new or opened project."""
+        self._undo_stack = []
+        self._redo_stack = []
+        self._history_tip = project_to_dict(self.project)
+
+    def _restore_history(self, snapshot):
+        """Replace the project with one undo or redo snapshot."""
+        self._history_lock = True
+        try:
+            self.project = project_from_dict(snapshot)
+            resolve_geometry(self.project)
+            self.dirty = True
+            self._fill_tree()
+            self._clear_form()
+            self._refresh_view()
+            self._update_title()
+        finally:
+            self._history_lock = False
+
+    def _undo(self):
+        """Undo the latest modeler operation, or the focused field edit."""
+        edit = self._focused_edit()
+        if isinstance(edit, QLineEdit):
+            edit.undo()
+            return
+        self._apply_fields()
+        if not self._undo_stack:
+            return
+        self._redo_stack.append(self._history_tip)
+        self._history_tip = self._undo_stack.pop()
+        self._restore_history(self._history_tip)
+        self.log.appendPlainText("Undo.")
+
+    def _redo(self):
+        """Redo the latest undone modeler operation, or the focused field edit."""
+        edit = self._focused_edit()
+        if isinstance(edit, QLineEdit):
+            edit.redo()
+            return
+        if not self._redo_stack:
+            return
+        self._undo_stack.append(self._history_tip)
+        self._history_tip = self._redo_stack.pop()
+        self._restore_history(self._history_tip)
+        self.log.appendPlainText("Redo.")
 
     def _check_item(self, item, visible):
         """Make a tree item checkable and set its visibility box."""
@@ -878,6 +1038,10 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             item = QTreeWidgetItem([solid.name])
             item.setData(0, Qt.ItemDataRole.UserRole, ("solid", i))
             self._check_item(item, solid.visible)
+            for j, cut in enumerate(solid.cuts):
+                child = QTreeWidgetItem([cut.name])
+                child.setData(0, Qt.ItemDataRole.UserRole, ("cut", i, j))
+                item.addChild(child)
             solids.addChild(item)
         self._check_group(solids, [solid.visible for solid in self.project.solids])
         ports = QTreeWidgetItem(["Ports"])
@@ -910,21 +1074,32 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self.tree.addTopLevelItem(root)
         self.tree.expandAll()
 
-    def _select_item(self, kind, index):
-        """Select a tree item by stored kind and index."""
+    def _find_data(self, item, data):
+        """Return the descendant whose stored data matches, if any."""
+        if item.data(0, Qt.ItemDataRole.UserRole) == data:
+            return item
+        for row in range(item.childCount()):
+            found = self._find_data(item.child(row), data)
+            if found is not None:
+                return found
+        return None
+
+    def _tree_item(self, kind, index):
+        """Return the tree item stored for one kind and index."""
         root = self.tree.topLevelItem(0)
         if root is None:
+            return None
+        return self._find_data(root, (kind, index))
+
+    def _select_item(self, kind, index, additive=False):
+        """Select a tree item by stored kind and index."""
+        item = self._tree_item(kind, index)
+        if item is None:
             return
-        for group in range(root.childCount()):
-            parent = root.child(group)
-            for row in range(parent.childCount()):
-                item = parent.child(row)
-                if item.data(0, Qt.ItemDataRole.UserRole) == (kind, index):
-                    self._activate_item(item)
-                    return
-            if parent.data(0, Qt.ItemDataRole.UserRole) == (kind, index):
-                self._activate_item(parent)
-                return
+        if additive:
+            self._toggle_item(item)
+            return
+        self._activate_item(item)
 
     def _activate_item(self, item):
         """Make one tree item the exclusive current selection."""
@@ -934,6 +1109,23 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self.tree.setCurrentItem(item)
         if same:
             self._refresh_view()
+
+    def _toggle_item(self, item):
+        """Add or remove one tree item from the current selection."""
+        selected = item.isSelected()
+        item.setSelected(not selected)
+        if selected:
+            if self.tree.currentItem() is item:
+                remaining = self.tree.selectedItems()
+                self.tree.setCurrentItem(remaining[0] if remaining else None)
+            return
+        self.tree.setCurrentItem(item)
+
+    def _ctrl_down(self):
+        """Return True if the control key is held."""
+        return bool(
+            QApplication.keyboardModifiers() & Qt.KeyboardModifier.ControlModifier
+        )
 
     def _clear_form(self):
         """Remove all property editor rows."""
@@ -989,6 +1181,7 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         try:
             self._clear_form()
             if current is None:
+                self._refresh_view()
                 return
             data = current.data(0, Qt.ItemDataRole.UserRole)
             if not data:
@@ -999,13 +1192,20 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         finally:
             self._updating = False
 
+    def _on_tree_selection(self):
+        """Refresh the 3D view when the tree selection changes."""
+        if not self._updating:
+            self._refresh_view()
+
     def _show_item(self, data):
         """Fill the property form for one tree item."""
-        kind, index = data
+        kind, index = data[0], data[1]
         if kind == "material":
             self._show_material(self.project.materials[index])
         elif kind == "solid":
             self._show_solid(self.project.solids[index])
+        elif kind == "cut":
+            self._show_solid(self.project.solids[index].cuts[data[2]], cut=True)
         elif kind == "port":
             port = self.project.ports[index]
             self._add_field("name", port.name)
@@ -1082,8 +1282,8 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self._set_color_button(button, chosen.name())
         self._apply_fields()
 
-    def _show_solid(self, solid):
-        """Fill the property form for one solid."""
+    def _show_solid(self, solid, cut=False):
+        """Fill the property form for one solid or stored cut."""
         names = [material.name for material in self.project.materials]
         self._add_field("name", solid.name)
         self._add_choice("kind", solid.kind, SOLID_KINDS, editable=False)
@@ -1093,9 +1293,12 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             self._add_field("radius", solid.params.get("radius", solid.radius))
         elif solid.kind == "cylinder":
             self._add_cylinder_fields(solid)
+        elif solid.kind == "arc":
+            self._add_arc_fields(solid)
         else:
             self._add_rect_fields(solid, solid.start, solid.stop)
-        self._add_field("priority", solid.priority)
+        if not cut:
+            self._add_field("priority", solid.priority)
 
     def _add_rect_fields(self, obj, start, stop):
         """Add origin and size fields for a rectangular box."""
@@ -1110,6 +1313,17 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self._add_field("diameter", solid.params.get("diameter", 2 * solid.radius))
         height = solid.stop[axis] - solid.start[axis]
         self._add_field("height", solid.params.get("height", height))
+
+    def _add_arc_fields(self, solid):
+        """Add origin, axis, radius, width, angles, and thickness for an arc."""
+        self._add_xyz(solid, "origin", solid.center)
+        axis = solid.axis if solid.axis in "xyz" else "z"
+        self._add_choice("axis", axis, ("x", "y", "z"), editable=False)
+        self._add_field("radius", solid.params.get("radius", solid.radius))
+        self._add_field("width", solid.params.get("width", solid.width))
+        self._add_field("start_angle", solid.params.get("start_angle", solid.start_angle))
+        self._add_field("sweep", solid.params.get("sweep", solid.sweep))
+        self._add_field("thickness", solid.params.get("thickness", solid.thickness))
 
     def _add_xyz(self, obj, prefix, values):
         """Add x/y/z fields for one coordinate triple."""
@@ -1149,12 +1363,12 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         data = current.data(0, Qt.ItemDataRole.UserRole)
         if not data or not self.fields:
             return
-        kind, index = data
+        kind = data[0]
         try:
-            rebuild = self._write_fields(kind, index, current)
+            rebuild = self._write_fields(data, current)
         except ValueError as exc:
             QMessageBox.warning(self, "Invalid value", str(exc))
-            if kind in ("material", "solid", "port"):
+            if kind in ("material", "solid", "port", "cut"):
                 self._on_select(current, None)
             return
         self._mark_dirty()
@@ -1163,12 +1377,15 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             return
         self._refresh_view()
 
-    def _write_fields(self, kind, index, current):
+    def _write_fields(self, data, current):
         """Apply the property form to the selected object."""
+        kind, index = data[0], data[1]
         if kind == "material":
             return self._apply_material(index, current)
         if kind == "solid":
             return self._apply_solid(index, current)
+        if kind == "cut":
+            return self._apply_cut(index, data[2], current)
         if kind == "port":
             self._apply_port(index, current)
         else:
@@ -1215,26 +1432,58 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         material.display = display
         if material.name != old:
             for solid in self.project.solids:
-                if solid.material == old:
-                    solid.material = material.name
+                for item in each_solid(solid):
+                    if item.material == old:
+                        item.material = material.name
         current.setText(0, material.name)
         return False
 
     def _apply_solid(self, index, current):
         """Write solid property values back into the project."""
         solid = self.project.solids[index]
+        saved = _clone_solid(solid, solid.name)
+        try:
+            rebuild = self._apply_solid_obj(solid, current)
+            if solid.cuts:
+                remaining_mesh(solid)
+            return rebuild
+        except ValueError:
+            self.project.solids[index] = saved
+            current.setText(0, saved.name)
+            raise
+
+    def _apply_cut(self, solid_index, cut_index, current):
+        """Write cut property values and keep the parent boolean valid."""
+        solid = self.project.solids[solid_index]
+        cut = solid.cuts[cut_index]
+        saved = _clone_solid(cut, cut.name)
+        try:
+            rebuild = self._apply_solid_obj(cut, current)
+            remaining_mesh(solid)
+            current.setText(0, cut.name)
+            return rebuild
+        except ValueError:
+            solid.cuts[cut_index] = saved
+            current.setText(0, saved.name)
+            raise
+
+    def _apply_solid_obj(self, solid, current):
+        """Write property values into one solid or cut."""
         kind = self._text("kind")
         if kind not in SOLID_KINDS:
-            raise ValueError("kind must be box, cylinder, or sphere")
+            raise ValueError("kind must be box, cylinder, sphere, or arc")
         material = self._text("material")
         if material not in [item.name for item in self.project.materials]:
             raise ValueError("unknown material")
         solid.name = self._text("name")
         solid.material = material
-        solid.priority = int(self._text("priority"))
+        if "priority" in self.fields:
+            solid.priority = int(self._text("priority"))
         current.setText(0, solid.name)
         if kind != solid.kind:
             solid.kind = kind
+            if kind == "arc":
+                self._seed_arc(solid)
             return True
         if kind == "sphere":
             solid.center = self._xyz(solid, "origin")
@@ -1243,10 +1492,14 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             )
         elif kind == "cylinder":
             self._apply_cylinder(solid)
+        elif kind == "arc":
+            self._apply_arc(solid)
         else:
             solid.start, solid.stop = self._rect_from_fields(solid)
         if kind in ("cylinder", "sphere") and solid.radius <= 0:
             raise ValueError("radius must be > 0")
+        if kind == "arc":
+            check_arc(solid)
         return False
 
     def _rect_from_fields(self, obj):
@@ -1276,6 +1529,40 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         solid.stop = list(origin)
         solid.stop[axis] = origin[axis] + height
         solid.radius = diameter / 2
+
+    def _seed_arc(self, solid):
+        """Fill usable arc defaults when a solid is changed to an arc."""
+        if solid.axis not in "xyz":
+            solid.axis = "z"
+        if solid.width <= 0:
+            solid.width = 1.0
+        if solid.radius <= 0.5 * solid.width:
+            solid.radius = solid.width
+        if solid.sweep == 0 or abs(solid.sweep) > 360:
+            solid.sweep = 90.0
+
+    def _apply_arc(self, solid):
+        """Write arc origin, axis, radius, width, angles, and thickness."""
+        axis_name = self._text("axis")
+        if axis_name not in "xyz":
+            raise ValueError("axis must be x, y, or z")
+        solid.axis = axis_name
+        solid.center = self._xyz(solid, "origin")
+        solid.radius = set_geom(
+            solid, "radius", self._text("radius"), self.project.variables
+        )
+        solid.width = set_geom(
+            solid, "width", self._text("width"), self.project.variables
+        )
+        solid.start_angle = set_geom(
+            solid, "start_angle", self._text("start_angle"), self.project.variables
+        )
+        solid.sweep = set_geom(
+            solid, "sweep", self._text("sweep"), self.project.variables
+        )
+        solid.thickness = set_geom(
+            solid, "thickness", self._text("thickness"), self.project.variables
+        )
 
     def _apply_port(self, index, current):
         """Write port property values back into the project."""
@@ -1376,6 +1663,11 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
                 name, material, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0, kind,
                 [0.0, 0.0, 0.0], 0.5,
             )
+        elif kind == "arc":
+            solid = Solid(
+                name, material, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0, kind,
+                [0.0, 0.0, 0.0], 5.0, width=1.0,
+            )
         else:
             solid = Solid(name, material, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], 0, kind)
         self.project.solids.append(solid)
@@ -1395,6 +1687,10 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
     def _add_sphere(self):
         """Add a default sphere solid."""
         self._add_solid("sphere")
+
+    def _add_arc(self):
+        """Add a default arc solid."""
+        self._add_solid("arc")
 
     def _add_port(self):
         """Add a default microstrip port and select it."""
@@ -1443,8 +1739,13 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             try:
                 resolve_geometry(self.project)
                 for solid in self.project.solids:
-                    if solid.kind in ("cylinder", "sphere") and solid.radius <= 0:
-                        raise ValueError("radius must be > 0")
+                    for item in each_solid(solid):
+                        if item.kind in ("cylinder", "sphere") and item.radius <= 0:
+                            raise ValueError("radius must be > 0")
+                        if item.kind == "arc":
+                            check_arc(item)
+                    if solid.cuts:
+                        remaining_mesh(solid)
             except ValueError:
                 self.project.variables = previous
                 resolve_geometry(self.project)
@@ -1503,7 +1804,11 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
                 self, "Copy", "Select one or more solids or ports to copy."
             )
             return
-        used = {solid.material for solid in solids}
+        used = {
+            item.material
+            for solid in solids
+            for item in each_solid(solid)
+        }
         materials = [
             _clone_material(material)
             for material in self.project.materials
@@ -1522,7 +1827,13 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
     def _restore_clip_vars(self, objects):
         """Add missing design variables used by copied geometry."""
         needed = set()
+        items = []
         for obj in objects:
+            if hasattr(obj, "cuts"):
+                items.extend(each_solid(obj))
+            else:
+                items.append(obj)
+        for obj in items:
             for text in obj.params.values():
                 needed.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", str(text)))
         for name in needed:
@@ -1592,17 +1903,43 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             f"Pasted {len(solids)} solid(s) and {len(ports)} port(s)."
         )
 
+    def _selected_cuts(self):
+        """Return selected cuts as (solid index, cut index) pairs."""
+        found = []
+        seen = set()
+        items = list(self.tree.selectedItems())
+        current = self.tree.currentItem()
+        if current is not None and current not in items:
+            items.append(current)
+        for item in items:
+            data = item.data(0, Qt.ItemDataRole.UserRole)
+            if data and data[0] == "cut" and data[1:] not in seen:
+                seen.add(data[1:])
+                found.append((data[1], data[2]))
+        found.sort()
+        return found
+
     def _delete(self):
-        """Delete the selected solids, port, or material."""
+        """Delete the selected solids, cuts, port, or material."""
         self._apply_fields()
         selected = self._selected_solids()
-        if selected:
+        cuts = self._selected_cuts()
+        if selected or cuts:
+            solid_ids = {index for index, _solid in selected}
+            for solid_index, cut_index in reversed(cuts):
+                if solid_index not in solid_ids:
+                    del self.project.solids[solid_index].cuts[cut_index]
             for index, _solid in reversed(selected):
                 del self.project.solids[index]
             self._mark_dirty()
             self._fill_tree()
             self._refresh_view()
-            self.log.appendPlainText(f"Deleted {len(selected)} solid(s).")
+            if selected:
+                self.log.appendPlainText(f"Deleted {len(selected)} solid(s).")
+            if cuts:
+                kept = [pair for pair in cuts if pair[0] not in solid_ids]
+                if kept:
+                    self.log.appendPlainText(f"Deleted {len(kept)} cut(s).")
             return
         current = self.tree.currentItem()
         data = current.data(0, Qt.ItemDataRole.UserRole) if current else None
@@ -1616,14 +1953,18 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             return
         if not data or data[0] != "material":
             QMessageBox.warning(
-                self, "Delete", "Select a solid, port, or material to delete."
+                self, "Delete", "Select a solid, cut, port, or material to delete."
             )
             return
         material = self.project.materials[data[1]]
         if material.kind == "PEC":
             QMessageBox.warning(self, "Delete", "PEC cannot be deleted.")
             return
-        used = any(solid.material == material.name for solid in self.project.solids)
+        used = any(
+            item.material == material.name
+            for solid in self.project.solids
+            for item in each_solid(solid)
+        )
         if used:
             QMessageBox.warning(
                 self, "Delete", f"{material.name} is still used by a solid."
@@ -1651,24 +1992,38 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self.log.appendPlainText(f"United {names} as {material}.")
 
     def _subtract(self):
-        """Raise cutter priorities so they override the first selected solid."""
+        """Store tool solids as cuts on each blank and remove the tools."""
         self._apply_fields()
         selected = self._selected_solids()
         if len(selected) < 2:
             QMessageBox.warning(
-                self, "Subtract", "Select a blank solid and at least one cutter."
+                self, "Subtract", "Select at least two solids to subtract."
             )
             return
-        blank = selected[0][1]
-        cutters = selected[1:]
-        for _index, cutter in cutters:
-            cutter.priority = blank.priority + 1
+        dialog = SubtractDialog(self, selected)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        blanks, tools = dialog.parts()
+        try:
+            for blank in blanks:
+                trial = _clone_solid(blank, blank.name)
+                trial.cuts.extend(_clone_solid(tool, tool.name) for tool in tools)
+                remaining_mesh(trial)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Subtract", str(exc))
+            return
+        for blank in blanks:
+            blank.cuts.extend(_clone_solid(tool, tool.name) for tool in tools)
+        tool_ids = {id(tool) for tool in tools}
+        self.project.solids = [
+            solid for solid in self.project.solids if id(solid) not in tool_ids
+        ]
         self._mark_dirty()
+        self._fill_tree()
         self._refresh_view()
-        names = ", ".join(cutter.name for _index, cutter in cutters)
-        self.log.appendPlainText(
-            f"Subtracted {names} from {blank.name} by raising cutter priority."
-        )
+        tool_names = ", ".join(solid.name for solid in tools)
+        blank_names = ", ".join(solid.name for solid in blanks)
+        self.log.appendPlainText(f"Subtracted {tool_names} from {blank_names}.")
 
     def _set_item_visible(self, item, visible):
         """Write visibility for a solid, port, or boundary tree item."""
@@ -1683,7 +2038,7 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
                     port.visible = visible
                 return True
             return False
-        kind, index = data
+        kind, index = data[0], data[1]
         if kind == "solid":
             self.project.solids[index].visible = visible
         elif kind == "port":
@@ -1769,7 +2124,7 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self.plotter.clear()
         self._pick_items = {}
         self._draw_solids()
-        self._draw_ports(data)
+        self._draw_ports()
         self._draw_boundaries(data)
         if self.project.axes_visible:
             self._draw_axes()
@@ -1790,6 +2145,8 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
     def _draw_solids(self):
         """Draw visible solids and remember their actors."""
         selected = {index for index, _solid in self._selected_solids()}
+        cuts = self._selected_cuts()
+        selected.update(solid_index for solid_index, _cut_index in cuts)
         for i, solid in enumerate(self.project.solids):
             if not solid.visible:
                 continue
@@ -1797,8 +2154,12 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             opacity = 1.0 - material.transparency
             if i in selected:
                 opacity = min(1.0, opacity + 0.25)
+            try:
+                mesh = _view_mesh(solid)
+            except ValueError:
+                mesh = _display_solid(solid)
             actor = self.plotter.add_mesh(
-                _display_solid(solid),
+                mesh,
                 color=material.color,
                 opacity=opacity,
                 style="wireframe" if material.display == "wireframe" else "surface",
@@ -1806,20 +2167,54 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
                 reset_camera=False,
             )
             self._remember_actor(actor, "solid", i)
+            if i in selected:
+                self._draw_outline(mesh)
+        for solid_index, cut_index in cuts:
+            solid = self.project.solids[solid_index]
+            if not solid.visible:
+                continue
+            cut = solid.cuts[cut_index]
+            try:
+                mesh = _view_mesh(cut)
+            except ValueError:
+                mesh = _display_solid(cut)
+            self.plotter.add_mesh(
+                mesh,
+                color="#ff0000",
+                style="wireframe",
+                line_width=2,
+                pickable=False,
+                reset_camera=False,
+            )
 
-    def _draw_ports(self, data):
+    def _draw_outline(self, mesh):
+        """Draw a red wireframe outline around a selected geometric object."""
+        self.plotter.add_mesh(
+            mesh,
+            color="#ff0000",
+            style="wireframe",
+            line_width=3,
+            pickable=False,
+            reset_camera=False,
+        )
+
+    def _draw_ports(self):
         """Draw visible ports with feed and excitation arrows."""
+        selected = {index for index, _port in self._selected_ports()}
         for i, port in enumerate(self.project.ports):
             if not port.visible:
                 continue
+            mesh = _display_box(port.start, port.stop)
             actor = self.plotter.add_mesh(
-                _display_box(port.start, port.stop),
+                mesh,
                 color="#4c8fe8",
                 style="wireframe",
-                line_width=4 if data == ("port", i) else 2,
+                line_width=4 if i in selected else 2,
                 reset_camera=False,
             )
             self._remember_actor(actor, "port", i)
+            if i in selected:
+                self._draw_outline(mesh)
             if port.show_prop_arrow:
                 self._draw_port_arrow(_port_arrow(self.project, port), "#d35400", i)
             if port.show_exc_arrows:
@@ -1950,10 +2345,12 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         item = None
         if actor is not None:
             item = self._pick_items.get(actor.GetAddressAsString(""))
+        additive = self._ctrl_down()
         if item is None:
-            self._deselect()
+            if not additive:
+                self._deselect()
             return
-        self._select_item(*item)
+        self._select_item(*item, additive=additive)
 
     def _deselect(self):
         """Clear the selected object after a click outside the model."""
@@ -2059,6 +2456,7 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self.path = path
         self.dirty = False
         self.result = None
+        self._reset_history()
         self._fit_view = True
         self._fill_tree()
         self._fill_plot_list()
