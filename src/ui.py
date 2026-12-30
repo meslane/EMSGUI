@@ -45,14 +45,19 @@ from vtkmodules.vtkRenderingCore import vtkCellPicker
 
 from model import (
     DISPLAY_KINDS,
+    GEOM_FUNCS,
     SOLID_KINDS,
+    LumpedElement,
     Material,
     Port,
     Solid,
     blank_project,
+    check_arc,
+    check_lumped,
     each_solid,
     eval_geom,
     load_project,
+    ny_name,
     pec_material,
     project_from_dict,
     project_to_dict,
@@ -60,7 +65,6 @@ from model import (
     save_project,
     set_geom,
     unique_name,
-    check_arc,
 )
 from openems_bridge import (
     msl_ends,
@@ -71,7 +75,6 @@ from openems_bridge import (
     simulate,
     solid_arc_mesh,
     solid_cylinder_mesh,
-    solid_extent,
     validate,
 )
 
@@ -88,8 +91,10 @@ PROP_TIPS = {
     "material": "Material assigned to this solid.",
     "origin": (
         "Origin in millimetres, a design variable, or an expression "
-        "with + - * / using variables and constants. Boxes and ports "
-        "use the start corner, spheres and arcs the center, cylinders the base."
+        "with + - * / and sin, cos, tan, deg2rad, or rad2deg. "
+        "Trig inputs are radians. Boxes, ports, and lumped elements "
+        "use the start corner, spheres and arcs the center, "
+        "cylinders the base."
     ),
     "size": (
         "Extent from the origin along this axis, in millimetres, a "
@@ -108,10 +113,14 @@ PROP_TIPS = {
         "Must be greater than 0 and less than twice the radius."
     ),
     "start_angle": (
-        "Arc start angle in degrees. 0 follows the cyclic in-plane axis: "
-        "y for an x-normal arc, z for y, and x for z."
+        "Arc start angle in degrees, a design variable, or an expression. "
+        "0 follows the cyclic in-plane axis: y for an x-normal arc, z for y, "
+        "and x for z. Use rad2deg to convert from radians."
     ),
-    "sweep": "Arc sweep in degrees, from -360 to 360 and not zero.",
+    "sweep": (
+        "Arc sweep in degrees, a design variable, or an expression, "
+        "from -360 to 360 and not zero. Use rad2deg to convert from radians."
+    ),
     "thickness": (
         "Arc extrusion along the normal, in millimetres, a design variable, "
         "or an expression. 0 makes a sheet."
@@ -137,8 +146,20 @@ PROP_TIPS = {
     "feed_r": "Feed resistance in ohms. Microstrip ports need a finite value such as 50.",
     "show_prop_arrow": "Show the orange propagation arrow for this port in the 3D view.",
     "show_exc_arrows": "Show the green excitation arrows for this port in the 3D view.",
+    "ny": "openEMS current direction of the lumped element: x, y, or z.",
+    "R": "Lumped resistance in ohms. Use 0 to omit the resistor.",
+    "C": "Lumped capacitance in farads. Use 0 to omit the capacitor.",
+    "L": "Lumped inductance in henries. Use 0 to omit the inductor.",
+    "caps": (
+        "Add PEC end plates so the lumped element contacts nearby metal. "
+        "openEMS enables this by default."
+    ),
+    "LEtype": (
+        "openEMS circuit type: 0 is parallel R, L, and C; "
+        "1 is series R, L, and C."
+    ),
     "spacing": "Distance between grid lines, in millimetres. Must be greater than 0.",
-    "plane": "Coordinate plane of the 2D grid: xy, xz, or yz.",
+    "plane": "Coordinate plane: xy, xz, or yz.",
     "f0": "Center frequency of the Gaussian excitation, in hertz.",
     "fc": (
         "20 dB half-bandwidth of the Gaussian excitation, in hertz. "
@@ -153,8 +174,8 @@ PROP_TIPS = {
         "The run can stop earlier if end_criteria is reached."
     ),
     "end_criteria": (
-        "Stop when leftover field energy has decayed to this fraction "
-        "of its peak, for example 1e-3."
+        "Stop when leftover field energy has decayed to this level "
+        "in dB relative to its peak, for example -20."
     ),
     "ref_impedance": (
         "Reference impedance in ohms used when converting port voltages "
@@ -232,33 +253,8 @@ def _port_axis(prop_dir):
     return 0
 
 
-def _launch_end(project, port, prop, exc, trace):
-    """Return the port end nearest the driven trace."""
-    low, high = sorted((float(port.start[prop]), float(port.stop[prop])))
-    width = 3 - prop - exc
-    port_w0 = min(float(port.start[width]), float(port.stop[width]))
-    port_w1 = max(float(port.start[width]), float(port.stop[width]))
-    pec = {material.name for material in project.materials if material.kind == "PEC"}
-    best = None
-    for solid in project.solids:
-        if solid.material not in pec:
-            continue
-        bounds = solid_extent(solid)
-        if trace < bounds[0][exc] - 1e-9 or trace > bounds[1][exc] + 1e-9:
-            continue
-        if bounds[1][width] < port_w0 - 1e-9 or bounds[0][width] > port_w1 + 1e-9:
-            continue
-        for end in (low, high):
-            gap = max(bounds[0][prop] - end, end - bounds[1][prop], 0.0)
-            if best is None or gap < best[0]:
-                best = (gap, end)
-    if best is None:
-        return float(port.stop[prop])
-    return best[1]
-
-
-def _port_back(project, port):
-    """Return oriented ends, axes, and the back corner away from the launch."""
+def _port_frame(project, port):
+    """Return solver-oriented port ends and the propagation and excitation axes."""
     try:
         start, stop = msl_ends(project, port)
     except ValueError:
@@ -269,15 +265,7 @@ def _port_back(project, port):
     exc = _port_axis(port.exc_dir)
     if prop == exc:
         return None
-    width = 3 - prop - exc
-    launch = _launch_end(project, port, prop, exc, float(start[exc]))
-    ends = (float(port.start[prop]), float(port.stop[prop]))
-    back = ends[0] if abs(ends[0] - launch) > abs(ends[1] - launch) else ends[1]
-    corner = 0.5 * (start + stop)
-    corner[prop] = back
-    corner[exc] = start[exc]
-    corner[width] = min(start[width], stop[width])
-    return start, stop, prop, exc, corner, back, launch
+    return start, stop, prop, exc
 
 
 def _edge_arrow(
@@ -305,14 +293,14 @@ def _edge_arrow(
 
 
 def _port_arrow(project, port):
-    """Return a feed arrow through the middle of the port box."""
-    frame = _port_back(project, port)
+    """Return a feed arrow from the oriented port start to the port stop."""
+    frame = _port_frame(project, port)
     if frame is None:
         return None
-    start, stop, prop, _exc, _corner, back, launch = frame
+    start, stop, prop, _exc = frame
     origin = 0.5 * (start + stop)
-    origin[prop] = back
-    span = launch - back
+    origin[prop] = start[prop]
+    span = float(stop[prop] - start[prop])
     return _edge_arrow(
         origin,
         prop,
@@ -325,11 +313,11 @@ def _port_arrow(project, port):
 
 
 def _exc_arrows(project, port):
-    """Return three excitation arrows across the back face of the port."""
-    frame = _port_back(project, port)
+    """Return three excitation arrows on the oriented port start face."""
+    frame = _port_frame(project, port)
     if frame is None:
         return []
-    start, stop, prop, exc, _corner, back, _launch = frame
+    start, stop, prop, exc = frame
     width = 3 - prop - exc
     low = min(float(start[width]), float(stop[width]))
     high = max(float(start[width]), float(stop[width]))
@@ -337,7 +325,7 @@ def _exc_arrows(project, port):
     arrows = []
     for frac in (0.25, 0.5, 0.75):
         origin = 0.5 * (start + stop)
-        origin[prop] = back
+        origin[prop] = start[prop]
         origin[exc] = stop[exc]
         origin[width] = low + frac * (high - low)
         arrow = _edge_arrow(origin, exc, np.sign(span), abs(span))
@@ -503,6 +491,41 @@ def _grid_mesh(plane, low, high, spacing):
     return mesh
 
 
+def _fdtd_slice(lines, plane, depth):
+    """Return the mesh grid on one plane at the given depth."""
+    const, axis_a, axis_b = GRID_AXES[plane]
+    coords_a = lines["xyz"[axis_a]]
+    coords_b = lines["xyz"[axis_b]]
+    if len(coords_a) < 2 or len(coords_b) < 2:
+        return pv.PolyData()
+    points = []
+    segs = []
+    for value in coords_a:
+        start = [0.0, 0.0, 0.0]
+        stop = [0.0, 0.0, 0.0]
+        start[const] = stop[const] = depth
+        start[axis_a] = stop[axis_a] = value
+        start[axis_b] = coords_b[0]
+        stop[axis_b] = coords_b[-1]
+        index = len(points)
+        points.extend((start, stop))
+        segs.extend((2, index, index + 1))
+    for value in coords_b:
+        start = [0.0, 0.0, 0.0]
+        stop = [0.0, 0.0, 0.0]
+        start[const] = stop[const] = depth
+        start[axis_b] = stop[axis_b] = value
+        start[axis_a] = coords_a[0]
+        stop[axis_a] = coords_a[-1]
+        index = len(points)
+        points.extend((start, stop))
+        segs.extend((2, index, index + 1))
+    mesh = pv.PolyData()
+    mesh.points = np.array(points, dtype=float)
+    mesh.lines = np.array(segs)
+    return mesh
+
+
 def _clone_solid(solid, name):
     """Return a solid copy with independent lists and design-variable bindings."""
     return Solid(
@@ -522,6 +545,47 @@ def _clone_solid(solid, name):
         axis=solid.axis,
         thickness=solid.thickness,
         cuts=[_clone_solid(cut, cut.name) for cut in solid.cuts],
+    )
+
+
+def _clone_lumped(element, name):
+    """Return a lumped-element copy with independent lists and bindings."""
+    return LumpedElement(
+        name,
+        list(element.start),
+        list(element.stop),
+        element.ny,
+        element.resistance,
+        element.capacitance,
+        element.inductance,
+        element.caps,
+        element.le_type,
+        element.priority,
+        element.visible,
+        dict(element.params),
+    )
+
+
+def _lumped_arrow(element):
+    """Return an arrow along ny through the lumped-element box."""
+    start = np.asarray(element.start, dtype=float)
+    stop = np.asarray(element.stop, dtype=float)
+    try:
+        axis = "xyz".index(ny_name(element.ny))
+    except ValueError:
+        return None
+    origin = 0.5 * (start + stop)
+    low = min(float(start[axis]), float(stop[axis]))
+    high = max(float(start[axis]), float(stop[axis]))
+    origin[axis] = low
+    return _edge_arrow(
+        origin,
+        axis,
+        1.0,
+        high - low,
+        tip_radius=0.035,
+        tip_length=0.125,
+        shaft_radius=0.015,
     )
 
 
@@ -790,6 +854,9 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self._redo_stack = []
         self._history_tip = project_to_dict(self.project)
         self._history_lock = False
+        self._mesh = None
+        self._mesh_visible = False
+        self._mesh_plane = "xy"
         self._build_ui()
         self._fill_tree()
         self._refresh_view()
@@ -815,6 +882,7 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         model_menu.addAction("Add Sphere", self._add_sphere)
         model_menu.addAction("Add Arc", self._add_arc)
         model_menu.addAction("Add MSL Port", self._add_port)
+        model_menu.addAction("Add Lumped Element", self._add_lumped)
         model_menu.addAction("Add Material", self._add_material)
         model_menu.addAction("Design Variables", self._edit_variables)
         model_menu.addSeparator()
@@ -1024,53 +1092,59 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         finally:
             self._updating = False
 
+    def _make_item(self, name, data=None, visible=None):
+        """Return a tree item with optional stored data and visibility."""
+        item = QTreeWidgetItem([name])
+        if data is not None:
+            item.setData(0, Qt.ItemDataRole.UserRole, data)
+        if visible is not None:
+            self._check_item(item, visible)
+        return item
+
+    def _object_group(self, title, objects, kind):
+        """Return a tree group of named objects, with visibility checks."""
+        group = QTreeWidgetItem([title])
+        check = kind != "material"
+        for i, obj in enumerate(objects):
+            item = self._make_item(
+                obj.name, (kind, i), obj.visible if check else None
+            )
+            if kind == "solid":
+                for j, cut in enumerate(obj.cuts):
+                    item.addChild(self._make_item(cut.name, ("cut", i, j)))
+            group.addChild(item)
+        if check:
+            self._check_group(group, [obj.visible for obj in objects])
+        return group
+
+    def _bound_group(self):
+        """Return the boundary-face tree group."""
+        bounds = self._make_item("Boundaries", ("boundaries", 0))
+        faces = self.project.sim.face_visible
+        for i, name in enumerate(FACE_NAMES):
+            label = f"{name} ({self.project.sim.boundaries[i]})"
+            bounds.addChild(self._make_item(label, ("boundary", i), faces[i]))
+        self._check_group(bounds, faces)
+        return bounds
+
     def _rebuild_tree(self):
         """Fill tree items for the current project."""
         self.tree.clear()
         root = QTreeWidgetItem(["Project"])
-        mats = QTreeWidgetItem(["Materials"])
-        for i, material in enumerate(self.project.materials):
-            item = QTreeWidgetItem([material.name])
-            item.setData(0, Qt.ItemDataRole.UserRole, ("material", i))
-            mats.addChild(item)
-        solids = QTreeWidgetItem(["Solids"])
-        for i, solid in enumerate(self.project.solids):
-            item = QTreeWidgetItem([solid.name])
-            item.setData(0, Qt.ItemDataRole.UserRole, ("solid", i))
-            self._check_item(item, solid.visible)
-            for j, cut in enumerate(solid.cuts):
-                child = QTreeWidgetItem([cut.name])
-                child.setData(0, Qt.ItemDataRole.UserRole, ("cut", i, j))
-                item.addChild(child)
-            solids.addChild(item)
-        self._check_group(solids, [solid.visible for solid in self.project.solids])
-        ports = QTreeWidgetItem(["Ports"])
-        for i, port in enumerate(self.project.ports):
-            item = QTreeWidgetItem([port.name])
-            item.setData(0, Qt.ItemDataRole.UserRole, ("port", i))
-            self._check_item(item, port.visible)
-            ports.addChild(item)
-        self._check_group(ports, [port.visible for port in self.project.ports])
-        bounds = QTreeWidgetItem(["Boundaries"])
-        bounds.setData(0, Qt.ItemDataRole.UserRole, ("boundaries", 0))
-        faces = self.project.sim.face_visible
-        for i, name in enumerate(FACE_NAMES):
-            item = QTreeWidgetItem([f"{name} ({self.project.sim.boundaries[i]})"])
-            item.setData(0, Qt.ItemDataRole.UserRole, ("boundary", i))
-            self._check_item(item, faces[i])
-            bounds.addChild(item)
-        self._check_group(bounds, faces)
-        axes = QTreeWidgetItem(["Axes"])
-        axes.setData(0, Qt.ItemDataRole.UserRole, ("axes", 0))
-        self._check_item(axes, self.project.axes_visible)
-        grid = QTreeWidgetItem(["Grid"])
-        grid.setData(0, Qt.ItemDataRole.UserRole, ("grid", 0))
-        self._check_item(grid, self.project.grid_visible)
-        sim = QTreeWidgetItem(["Simulation"])
-        sim.setData(0, Qt.ItemDataRole.UserRole, ("sim", 0))
-        results = QTreeWidgetItem(["Results"])
-        results.setData(0, Qt.ItemDataRole.UserRole, ("results", 0))
-        root.addChildren([mats, solids, ports, bounds, axes, grid, sim, results])
+        root.addChildren(
+            [
+                self._object_group("Materials", self.project.materials, "material"),
+                self._object_group("Solids", self.project.solids, "solid"),
+                self._object_group("Ports", self.project.ports, "port"),
+                self._object_group("Lumped", self.project.lumped, "lumped"),
+                self._bound_group(),
+                self._make_item("Axes", ("axes", 0), self.project.axes_visible),
+                self._make_item("Grid", ("grid", 0), self.project.grid_visible),
+                self._make_item("Mesh", ("mesh", 0), self._mesh_visible),
+                self._make_item("Simulation", ("sim", 0)),
+                self._make_item("Results", ("results", 0)),
+            ]
+        )
         self.tree.addTopLevelItem(root)
         self.tree.expandAll()
 
@@ -1217,6 +1291,8 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             self._add_field("feed_r", port.feed_r)
             self._add_check("show_prop_arrow", port.show_prop_arrow)
             self._add_check("show_exc_arrows", port.show_exc_arrows)
+        elif kind == "lumped":
+            self._show_lumped(self.project.lumped[index])
         elif kind == "boundaries":
             for i, name in enumerate(FACE_NAMES):
                 self._add_field(f"{name}_pad", self.project.sim.pads[i])
@@ -1226,6 +1302,8 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         elif kind == "grid":
             self._add_field("spacing", self.project.grid_spacing)
             self._add_choice("plane", self.project.grid_plane, GRID_PLANES, editable=False)
+        elif kind == "mesh":
+            self._show_mesh()
         elif kind == "sim":
             sim = self.project.sim
             self._add_field("f0", sim.f0)
@@ -1237,6 +1315,17 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             self._add_field("ref_impedance", sim.ref_impedance)
         elif kind == "results":
             self.tabs.setCurrentIndex(1)
+
+    def _show_lumped(self, element):
+        """Fill the property form for one lumped element."""
+        self._add_field("name", element.name)
+        self._add_rect_fields(element, element.start, element.stop)
+        self._add_choice("ny", element.ny, ("x", "y", "z"), editable=False)
+        self._add_field("R", element.resistance)
+        self._add_field("C", element.capacitance)
+        self._add_field("L", element.inductance)
+        self._add_check("caps", element.caps)
+        self._add_choice("LEtype", element.le_type, ("0", "1"), editable=False)
 
     def _show_material(self, material):
         """Fill the property form for one material."""
@@ -1368,10 +1457,11 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             rebuild = self._write_fields(data, current)
         except ValueError as exc:
             QMessageBox.warning(self, "Invalid value", str(exc))
-            if kind in ("material", "solid", "port", "cut"):
+            if kind in ("material", "solid", "port", "cut", "lumped"):
                 self._on_select(current, None)
             return
-        self._mark_dirty()
+        if kind != "mesh":
+            self._mark_dirty()
         if rebuild:
             self._on_select(current, None)
             return
@@ -1388,6 +1478,10 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             return self._apply_cut(index, data[2], current)
         if kind == "port":
             self._apply_port(index, current)
+        elif kind == "lumped":
+            self._apply_lumped(index, current)
+        elif kind == "mesh":
+            self._apply_mesh()
         else:
             self._apply_setup(kind, index, current)
         return False
@@ -1578,6 +1672,38 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         port.show_exc_arrows = self.fields["show_exc_arrows"].isChecked()
         current.setText(0, port.name)
 
+    def _apply_lumped(self, index, current):
+        """Write lumped-element property values back into the project."""
+        element = self.project.lumped[index]
+        saved = _clone_lumped(element, element.name)
+        try:
+            name = self._text("name")
+            if not name:
+                raise ValueError("name must not be empty")
+            names = [
+                item.name
+                for i, item in enumerate(self.project.lumped)
+                if i != index
+            ]
+            names.extend(material.name for material in self.project.materials)
+            names.extend(port.name for port in self.project.ports)
+            if name in names:
+                raise ValueError(f"{name} already exists")
+            element.name = name
+            element.start, element.stop = self._rect_from_fields(element)
+            element.ny = ny_name(self._text("ny"))
+            element.resistance = float(self._text("R"))
+            element.capacitance = float(self._text("C"))
+            element.inductance = float(self._text("L"))
+            element.caps = self.fields["caps"].isChecked()
+            element.le_type = int(self._text("LEtype"))
+            check_lumped(element)
+            current.setText(0, element.name)
+        except ValueError:
+            self.project.lumped[index] = saved
+            current.setText(0, saved.name)
+            raise
+
     def _apply_setup(self, kind, index, current):
         """Write boundary or simulation property values back into the project."""
         if kind == "boundaries":
@@ -1607,7 +1733,10 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
                 raise ValueError("feed_shift_scale must be >= 0")
             sim.feed_shift_scale = scale
             sim.nr_ts = int(float(self._text("nr_ts")))
-            sim.end_criteria = float(self._text("end_criteria"))
+            criteria = float(self._text("end_criteria"))
+            if criteria >= 0:
+                raise ValueError("end_criteria must be < 0 dB")
+            sim.end_criteria = criteria
             sim.ref_impedance = float(self._text("ref_impedance"))
 
     def _selected_kind(self, kind, objects):
@@ -1633,6 +1762,10 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
     def _selected_ports(self):
         """Return selected ports as (index, port) pairs in tree order."""
         return self._selected_kind("port", self.project.ports)
+
+    def _selected_lumped(self):
+        """Return selected lumped elements as (index, element) pairs."""
+        return self._selected_kind("lumped", self.project.lumped)
 
     def _default_material(self):
         """Return the first material name, creating PEC if the list is empty."""
@@ -1711,6 +1844,20 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self._select_item("port", len(self.project.ports) - 1)
         self.log.appendPlainText(f"Added {port.name}.")
 
+    def _add_lumped(self):
+        """Add a default openEMS lumped element and select it."""
+        self._apply_fields()
+        used = [element.name for element in self.project.lumped]
+        used.extend(material.name for material in self.project.materials)
+        used.extend(port.name for port in self.project.ports)
+        name = unique_name(used, "Lumped")
+        element = LumpedElement(name, [0.0, -0.5, 0.0], [1.0, 0.5, 0.0])
+        self.project.lumped.append(element)
+        self._mark_dirty()
+        self._fill_tree()
+        self._select_item("lumped", len(self.project.lumped) - 1)
+        self.log.appendPlainText(f"Added {element.name}.")
+
     def _add_material(self):
         """Add a material from the creation dialog and select it."""
         self._apply_fields()
@@ -1746,6 +1893,8 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
                             check_arc(item)
                     if solid.cuts:
                         remaining_mesh(solid)
+                for element in self.project.lumped:
+                    check_lumped(element)
             except ValueError:
                 self.project.variables = previous
                 resolve_geometry(self.project)
@@ -1786,7 +1935,7 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         return None
 
     def _copy(self):
-        """Copy the selected solids and ports, including design-variable bindings."""
+        """Copy selected solids, ports, and lumped elements with their bindings."""
         self._apply_fields()
         solids = [
             _clone_solid(solid, solid.name) for _index, solid in self._selected_solids()
@@ -1795,13 +1944,19 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             _clone_port(port, port.name, port.number)
             for _index, port in self._selected_ports()
         ]
-        if not solids and not ports:
+        lumped = [
+            _clone_lumped(element, element.name)
+            for _index, element in self._selected_lumped()
+        ]
+        if not solids and not ports and not lumped:
             edit = self._focused_edit()
             if edit is not None:
                 edit.copy()
                 return
             QMessageBox.warning(
-                self, "Copy", "Select one or more solids or ports to copy."
+                self,
+                "Copy",
+                "Select one or more solids, ports, or lumped elements to copy.",
             )
             return
         used = {
@@ -1817,11 +1972,13 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self._clipboard = {
             "solids": solids,
             "ports": ports,
+            "lumped": lumped,
             "materials": materials,
             "variables": dict(self.project.variables),
         }
         self.log.appendPlainText(
-            f"Copied {len(solids)} solid(s) and {len(ports)} port(s)."
+            f"Copied {len(solids)} solid(s), {len(ports)} port(s), "
+            f"and {len(lumped)} lumped element(s)."
         )
 
     def _restore_clip_vars(self, objects):
@@ -1836,6 +1993,7 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         for obj in items:
             for text in obj.params.values():
                 needed.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", str(text)))
+        needed.difference_update(GEOM_FUNCS)
         for name in needed:
             if (
                 name not in self.project.variables
@@ -1872,15 +2030,30 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self.project.ports.extend(pasted)
         return pasted
 
+    def _paste_lumped(self):
+        """Paste clipboard lumped elements under unique names."""
+        used = [element.name for element in self.project.lumped]
+        used.extend(material.name for material in self.project.materials)
+        used.extend(port.name for port in self.project.ports)
+        pasted = []
+        for element in self._clipboard.get("lumped", []):
+            name = unique_name(used, element.name)
+            used.append(name)
+            pasted.append(_clone_lumped(element, name))
+        self.project.lumped.extend(pasted)
+        return pasted
+
     def _paste(self):
-        """Paste copied solids and ports, restoring missing materials or variables."""
+        """Paste copied solids, ports, and lumped elements."""
         if not self._clipboard:
             edit = self._focused_edit()
             if edit is not None:
                 edit.paste()
                 return
             QMessageBox.warning(
-                self, "Paste", "Copy one or more solids or ports first."
+                self,
+                "Paste",
+                "Copy one or more solids, ports, or lumped elements first.",
             )
             return
         names = [material.name for material in self.project.materials]
@@ -1889,18 +2062,25 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
                 self.project.materials.append(_clone_material(material))
                 names.append(material.name)
         clip_ports = self._clipboard.get("ports", [])
-        self._restore_clip_vars(self._clipboard["solids"] + clip_ports)
+        clip_lumped = self._clipboard.get("lumped", [])
+        self._restore_clip_vars(
+            self._clipboard["solids"] + clip_ports + clip_lumped
+        )
         solids = self._paste_solids()
         ports = self._paste_ports()
+        lumped = self._paste_lumped()
         resolve_geometry(self.project)
         self._mark_dirty()
         self._fill_tree()
-        if ports and not solids:
+        if lumped and not solids and not ports:
+            self._select_item("lumped", len(self.project.lumped) - 1)
+        elif ports and not solids:
             self._select_item("port", len(self.project.ports) - 1)
         elif solids:
             self._select_item("solid", len(self.project.solids) - 1)
         self.log.appendPlainText(
-            f"Pasted {len(solids)} solid(s) and {len(ports)} port(s)."
+            f"Pasted {len(solids)} solid(s), {len(ports)} port(s), "
+            f"and {len(lumped)} lumped element(s)."
         )
 
     def _selected_cuts(self):
@@ -1920,7 +2100,7 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         return found
 
     def _delete(self):
-        """Delete the selected solids, cuts, port, or material."""
+        """Delete the selected solids, cuts, port, lumped element, or material."""
         self._apply_fields()
         selected = self._selected_solids()
         cuts = self._selected_cuts()
@@ -1951,9 +2131,19 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             self._refresh_view()
             self.log.appendPlainText(f"Deleted {port.name}.")
             return
+        if data and data[0] == "lumped":
+            element = self.project.lumped[data[1]]
+            del self.project.lumped[data[1]]
+            self._mark_dirty()
+            self._fill_tree()
+            self._refresh_view()
+            self.log.appendPlainText(f"Deleted {element.name}.")
+            return
         if not data or data[0] != "material":
             QMessageBox.warning(
-                self, "Delete", "Select a solid, cut, port, or material to delete."
+                self,
+                "Delete",
+                "Select a solid, cut, port, lumped element, or material to delete.",
             )
             return
         material = self.project.materials[data[1]]
@@ -2025,24 +2215,33 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         blank_names = ", ".join(solid.name for solid in blanks)
         self.log.appendPlainText(f"Subtracted {tool_names} from {blank_names}.")
 
+    def _set_group_visible(self, title, visible):
+        """Set visibility for every object in a named tree group."""
+        groups = {
+            "Solids": self.project.solids,
+            "Ports": self.project.ports,
+            "Lumped": self.project.lumped,
+        }
+        objects = groups.get(title)
+        if objects is None:
+            return False
+        for obj in objects:
+            obj.visible = visible
+        return True
+
     def _set_item_visible(self, item, visible):
-        """Write visibility for a solid, port, or boundary tree item."""
+        """Write visibility for a solid, port, lumped, or boundary tree item."""
         data = item.data(0, Qt.ItemDataRole.UserRole)
         if not data:
-            if item.text(0) == "Solids":
-                for solid in self.project.solids:
-                    solid.visible = visible
-                return True
-            if item.text(0) == "Ports":
-                for port in self.project.ports:
-                    port.visible = visible
-                return True
-            return False
+            return self._set_group_visible(item.text(0), visible)
         kind, index = data[0], data[1]
-        if kind == "solid":
-            self.project.solids[index].visible = visible
-        elif kind == "port":
-            self.project.ports[index].visible = visible
+        objects = {
+            "solid": self.project.solids,
+            "port": self.project.ports,
+            "lumped": self.project.lumped,
+        }
+        if kind in objects:
+            objects[kind][index].visible = visible
         elif kind == "boundary":
             self.project.sim.face_visible[index] = visible
         elif kind == "boundaries":
@@ -2051,6 +2250,8 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
             self.project.axes_visible = visible
         elif kind == "grid":
             self.project.grid_visible = visible
+        elif kind == "mesh" and not (visible and self._mesh is None):
+            self._mesh_visible = visible
         else:
             return False
         return True
@@ -2060,15 +2261,22 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self._updating = True
         try:
             root = self.tree.topLevelItem(0)
-            solids, ports, bounds = root.child(1), root.child(2), root.child(3)
-            self._check_item(root.child(4), self.project.axes_visible)
-            self._check_item(root.child(5), self.project.grid_visible)
+            solids, ports = root.child(1), root.child(2)
+            lumped, bounds = root.child(3), root.child(4)
+            self._check_item(root.child(5), self.project.axes_visible)
+            self._check_item(root.child(6), self.project.grid_visible)
+            self._check_item(root.child(7), self._mesh_visible)
             for i, solid in enumerate(self.project.solids):
                 self._check_item(solids.child(i), solid.visible)
             self._check_group(solids, [solid.visible for solid in self.project.solids])
             for i, port in enumerate(self.project.ports):
                 self._check_item(ports.child(i), port.visible)
             self._check_group(ports, [port.visible for port in self.project.ports])
+            for i, element in enumerate(self.project.lumped):
+                self._check_item(lumped.child(i), element.visible)
+            self._check_group(
+                lumped, [element.visible for element in self.project.lumped]
+            )
             faces = self.project.sim.face_visible
             for i, visible in enumerate(faces):
                 self._check_item(bounds.child(i), visible)
@@ -2086,25 +2294,40 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         if item.checkState(0) == Qt.CheckState.PartiallyChecked:
             return
         visible = item.checkState(0) == Qt.CheckState.Checked
+        data = item.data(0, Qt.ItemDataRole.UserRole)
+        if data and data[0] == "mesh" and visible and self._mesh is None:
+            QMessageBox.information(
+                self, "Mesh", "Validate or run a simulation to generate the mesh."
+            )
+            self._sync_checks()
+            return
         if not self._set_item_visible(item, visible):
             return
         self._sync_checks()
-        self._mark_dirty()
+        if not data or data[0] != "mesh":
+            self._mark_dirty()
         self._refresh_view()
 
     def _set_selected_visible(self, visible):
-        """Hide or show the selected solids, ports, and boundaries."""
+        """Hide or show the selected solids, ports, lumped elements, and boundaries."""
         items = self.tree.selectedItems()
         changed = False
         for item in items:
             changed = self._set_item_visible(item, visible) or changed
         if not changed:
             QMessageBox.warning(
-                self, "Visibility", "Select a solid, port, boundary, axes, or grid."
+                self,
+                "Visibility",
+                "Select a solid, port, lumped element, boundary, axes, grid, or mesh.",
             )
             return
         self._sync_checks()
-        self._mark_dirty()
+        mesh_only = all(
+            (item.data(0, Qt.ItemDataRole.UserRole) or (None,))[0] == "mesh"
+            for item in items
+        )
+        if not mesh_only:
+            self._mark_dirty()
         self._refresh_view()
 
     def _hide(self):
@@ -2116,7 +2339,7 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self._set_selected_visible(True)
 
     def _refresh_view(self):
-        """Redraw solids, ports, and boundary faces in the 3D viewport."""
+        """Redraw solids, ports, lumped elements, and boundary faces."""
         reset = self._fit_view or not self._camera_ready
         camera = None if reset else list(self.plotter.camera_position)
         current = self.tree.currentItem()
@@ -2125,7 +2348,10 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self._pick_items = {}
         self._draw_solids()
         self._draw_ports()
+        self._draw_lumped()
         self._draw_boundaries(data)
+        if self._mesh_visible and self._mesh is not None:
+            self._draw_mesh()
         if self.project.axes_visible:
             self._draw_axes()
         self.plotter.add_axes(color="#222222")
@@ -2221,6 +2447,32 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
                 for arrow in _exc_arrows(self.project, port):
                     self._draw_port_arrow(arrow, "#1a7f4b", i)
 
+    def _draw_lumped(self):
+        """Draw visible lumped elements with a direction arrow along ny."""
+        selected = {index for index, _element in self._selected_lumped()}
+        for i, element in enumerate(self.project.lumped):
+            if not element.visible:
+                continue
+            mesh = _display_box(element.start, element.stop)
+            actor = self.plotter.add_mesh(
+                mesh,
+                color="#9b59b6",
+                style="wireframe",
+                line_width=4 if i in selected else 2,
+                reset_camera=False,
+            )
+            self._remember_actor(actor, "lumped", i)
+            if i in selected:
+                self._draw_outline(mesh)
+            self._draw_lumped_arrow(_lumped_arrow(element), i)
+
+    def _draw_lumped_arrow(self, arrow, index):
+        """Draw one lumped-element arrow and make it select that element."""
+        if arrow is None:
+            return
+        actor = self.plotter.add_mesh(arrow, color="#8e44ad", reset_camera=False)
+        self._remember_actor(actor, "lumped", index)
+
     def _draw_port_arrow(self, arrow, color, index):
         """Draw one port arrow and make it select that port."""
         if arrow is None:
@@ -2244,6 +2496,60 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
                 reset_camera=False,
             )
             self._remember_actor(actor, "boundary", i)
+
+    def _mesh_axis_lines(self):
+        """Return mesh lines along the current slice normal."""
+        if self._mesh is None:
+            return []
+        axis = GRID_AXES[self._mesh_plane][0]
+        return self._mesh["xyz"[axis]]
+
+    def _store_mesh(self, mesh):
+        """Keep a newly generated mesh and refresh the slice view."""
+        self._mesh = mesh
+        current = self.tree.currentItem()
+        data = current.data(0, Qt.ItemDataRole.UserRole) if current else None
+        if data and data[0] == "mesh":
+            self._on_select(current, None)
+        elif self._mesh_visible:
+            self._refresh_view()
+
+    def _show_mesh(self):
+        """Fill the Mesh property form with the plane choice and a note."""
+        self._add_choice("plane", self._mesh_plane, GRID_PLANES, editable=False)
+        note = QLabel(
+            "This mesh is rectilinear, so every slice of the selected "
+            "plane shows the same line pattern."
+        )
+        note.setWordWrap(True)
+        self.prop_form.addRow(note)
+
+    def _apply_mesh(self):
+        """Write the mesh slice plane from the property form."""
+        plane = self._text("plane")
+        if plane not in GRID_PLANES:
+            raise ValueError("plane must be xy, xz, or yz")
+        self._mesh_plane = plane
+        if self._mesh is not None:
+            self._mesh_visible = True
+            self._sync_checks()
+
+    def _draw_mesh(self):
+        """Draw the generated mesh on the selected slice plane."""
+        lines = self._mesh_axis_lines()
+        if not lines:
+            return
+        depth = min(lines, key=abs)
+        mesh = _fdtd_slice(self._mesh, self._mesh_plane, depth)
+        if mesh.n_points == 0:
+            return
+        self.plotter.add_mesh(
+            mesh,
+            color="#4a5560",
+            line_width=1,
+            pickable=False,
+            reset_camera=False,
+        )
 
     def _draw_grid(self):
         """Draw the 2D grid so it fills the current view."""
@@ -2456,6 +2762,9 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self.path = path
         self.dirty = False
         self.result = None
+        self._mesh = None
+        self._mesh_visible = False
+        self._mesh_plane = "xy"
         self._reset_history()
         self._fit_view = True
         self._fill_tree()
@@ -2559,14 +2868,16 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         sim_path = os.path.join(tempfile.gettempdir(), "emsgui_validate")
         self.validate_action.setEnabled(False)
         try:
-            report = validate(self.project, sim_path)
+            report, mesh = validate(self.project, sim_path)
         except Exception as exc:  # pylint: disable=broad-exception-caught
             self.log.appendPlainText(f"Validation failed: {exc}")
             QMessageBox.critical(self, "Validation failed", str(exc))
             return
         finally:
             self.validate_action.setEnabled(True)
+        self._store_mesh(mesh)
         self.log.appendPlainText(report)
+        self.log.appendPlainText("Generated mesh is available under Mesh.")
         QMessageBox.information(self, "Validation", report)
 
     def _run(self):
@@ -2588,6 +2899,8 @@ class MainWindow(QMainWindow):  # pylint: disable=too-many-instance-attributes
         self.run_action.setEnabled(True)
         self.log.appendPlainText("Simulation finished.")
         self.result = result
+        self._store_mesh(result.get("mesh"))
+        self.log.appendPlainText("Generated mesh is available under Mesh.")
         try:
             self.log.appendPlainText(network_checks(self.project, result))
         except Exception as exc:  # pylint: disable=broad-exception-caught

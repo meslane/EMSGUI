@@ -19,7 +19,10 @@ from model import (
     arc_axes,
     arc_coords,
     arc_outline,
+    check_lumped,
     each_solid,
+    end_criteria_linear,
+    ny_name,
     point_in_arc,
     solid_bounds,
 )
@@ -137,7 +140,7 @@ def solid_extent(solid):
 
 
 def axis_limits(project):
-    """Return min/max coordinates covering all solids and ports, then padded."""
+    """Return min/max coordinates covering solids, ports, and lumped boxes."""
     lows = []
     highs = []
     for solid in project.solids:
@@ -146,6 +149,10 @@ def axis_limits(project):
         highs.append(high)
     for port in project.ports:
         low, high = _port_bounds(port)
+        lows.append(low)
+        highs.append(high)
+    for element in project.lumped:
+        low, high = _port_bounds(element)
         lows.append(low)
         highs.append(high)
     if lows:
@@ -238,6 +245,15 @@ def _primitive_mesh_values(solid, ny):
     return values
 
 
+def mesh_lines(csx):
+    """Return the sorted rectilinear mesh lines from a CSX structure."""
+    grid = csx.GetGrid()
+    return {
+        axis: sorted(float(value) for value in grid.GetLines(axis))
+        for axis in "xyz"
+    }
+
+
 def _build_mesh(fdtd, csx, project, props):
     """Place solid edges, metal edges, substrate samples, and a padded domain."""
     mesh = csx.GetGrid()
@@ -247,9 +263,9 @@ def _build_mesh(fdtd, csx, project, props):
         values = {low[ny], high[ny]}
         for solid in project.solids:
             values.update(_solid_mesh_values(solid, ny))
-        for port in project.ports:
-            values.add(port.start[ny])
-            values.add(port.stop[ny])
+        for obj in project.ports + project.lumped:
+            values.add(obj.start[ny])
+            values.add(obj.stop[ny])
         mesh.AddLine(axis, sorted(values))
     for material in project.materials:
         if material.kind == "PEC":
@@ -269,9 +285,9 @@ def _build_mesh(fdtd, csx, project, props):
         mesh.AddLine("z", high[2])
     mesh.SmoothMeshLines("all", project.sim.mesh_res)
     _drop_small_cells(mesh, project.sim.mesh_res / 8)
-    for port in project.ports:
+    for obj in project.ports + project.lumped:
         for index, axis in enumerate("xyz"):
-            mesh.AddLine(axis, [float(port.start[index]), float(port.stop[index])])
+            mesh.AddLine(axis, [float(obj.start[index]), float(obj.stop[index])])
 
 
 def _add_polyhedron(prop, mesh, priority):
@@ -310,13 +326,41 @@ def _add_solid(prop, solid):
         prop.AddBox(solid.start, solid.stop, priority=solid.priority)
 
 
+def _lumped_priority(project, element):
+    """Return a lumped-element priority that stays above every solid."""
+    highest = max((solid.priority for solid in project.solids), default=0)
+    return max(int(element.priority), highest + 1)
+
+
+def _add_lumped(csx, project):
+    """Add each GUI lumped element as an openEMS LumpedElement box."""
+    for element in project.lumped:
+        check_lumped(element)
+        prop = csx.AddLumpedElement(
+            element.name,
+            ny=ny_name(element.ny),
+            R=float(element.resistance),
+            C=float(element.capacitance),
+            L=float(element.inductance),
+            caps=bool(element.caps),
+            LEtype=int(element.le_type),
+        )
+        prop.AddBox(
+            element.start, element.stop, priority=_lumped_priority(project, element)
+        )
+
+
 def build_simulation(project):
-    """Create the FDTD operator, CSX structure, and MSL ports."""
+    """Create the FDTD operator, CSX structure, lumped elements, and MSL ports."""
     csx = ContinuousStructure()
     props = _material_map(csx, project)
     for solid in project.solids:
         _add_solid(props[solid.material], solid)
-    fdtd = openEMS(NrTS=project.sim.nr_ts, EndCriteria=project.sim.end_criteria)
+    _add_lumped(csx, project)
+    fdtd = openEMS(
+        NrTS=project.sim.nr_ts,
+        EndCriteria=end_criteria_linear(project.sim.end_criteria),
+    )
     fdtd.SetCSX(csx)
     fdtd.SetGaussExcite(project.sim.f0, project.sim.fc)
     fdtd.SetBoundaryCond(project.sim.boundaries)
@@ -343,7 +387,7 @@ def build_simulation(project):
                 priority=_port_priority(project, port),
             )
         )
-    return fdtd, ports
+    return fdtd, ports, mesh_lines(csx)
 
 
 def _s_name(recv, drive):
@@ -586,12 +630,12 @@ def _cell_size_line(project):
 
 
 def validate(project, sim_path):
-    """Build the mesh, run openEMS preprocessing, and return a setup report."""
+    """Build the mesh, run openEMS preprocessing, and return a report and mesh."""
     sim_path = os.path.abspath(sim_path)
     os.makedirs(sim_path, exist_ok=True)
     saved = _drive_port(project, 0) if project.ports else None
     try:
-        fdtd, _ports = build_simulation(project)
+        fdtd, _ports, mesh = build_simulation(project)
         xml = os.path.join(sim_path, "validate.xml")
         fdtd.Write2XML(xml)
         proc = subprocess.run(
@@ -619,7 +663,7 @@ def validate(project, sim_path):
     warnings = [line for line in lines if "Warning" in line or "Error" in line]
     if not warnings:
         lines.append("openEMS setup warnings: none")
-    return "\n".join(lines)
+    return "\n".join(lines), mesh
 
 
 def _touchstone_pairs(numbers):
@@ -690,13 +734,16 @@ def simulate(project, sim_path, log=None):
     )
     traces = {}
     complex_traces = {}
+    mesh = None
     try:
         for driven, port in enumerate(project.ports):
             saved = _drive_port(project, driven)
             try:
                 if log:
                     log(f"Building CSXCAD model for {port.name}...")
-                fdtd, ports = build_simulation(project)
+                fdtd, ports, lines = build_simulation(project)
+                if mesh is None:
+                    mesh = lines
                 run_path = os.path.join(sim_path, f"port_{port.number}")
                 if log:
                     log(f"Running openEMS in {run_path}")
@@ -711,6 +758,6 @@ def simulate(project, sim_path, log=None):
             finally:
                 _restore_excite(project, saved)
                 os.chdir(cwd)
-        return {"freq": freq, "s_db": traces, "s": complex_traces}
+        return {"freq": freq, "s_db": traces, "s": complex_traces, "mesh": mesh}
     finally:
         os.chdir(cwd)

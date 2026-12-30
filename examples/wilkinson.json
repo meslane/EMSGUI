@@ -8,13 +8,24 @@
       "kappa": 0.0,
       "sigma": 0.0,
       "color": "#c4a35a",
+      "transparency": 0.0,
+      "display": "solid"
+    },
+    {
+      "name": "Substrate",
+      "kind": "material",
+      "epsilon": 3.3,
+      "mue": 1.0,
+      "kappa": 0.0,
+      "sigma": 0.0,
+      "color": "#348601",
       "transparency": 0.45,
       "display": "solid"
     }
   ],
   "solids": [
     {
-      "name": "Arc",
+      "name": "Ring",
       "material": "PEC",
       "start": [
         0.0,
@@ -33,27 +44,33 @@
         0.0,
         0.0
       ],
-      "radius": 5.0,
+      "radius": 7.0,
       "visible": true,
-      "params": {},
-      "width": 1.0,
-      "start_angle": 22.5,
-      "sweep": 315.0,
+      "params": {
+        "radius": "r_ring",
+        "width": "w_70",
+        "start_angle": "ang_end",
+        "sweep": "360 - (2* ang_end)"
+      },
+      "width": 0.78,
+      "start_angle": 20.0,
+      "sweep": 320.0,
       "axis": "z",
-      "thickness": 0.0
+      "thickness": 0.0,
+      "cuts": []
     },
     {
-      "name": "Box",
+      "name": "In",
       "material": "PEC",
       "start": [
-        0.0,
-        0.0,
-        -0.5
+        -7.0,
+        -0.71,
+        0.0
       ],
       "stop": [
-        -10.0,
-        1.0,
-        0.5
+        -17.0,
+        0.71,
+        0.0
       ],
       "priority": 1,
       "kind": "box",
@@ -64,15 +81,215 @@
       ],
       "radius": 1.0,
       "visible": true,
-      "params": {},
+      "params": {
+        "origin_x": "-r_ring",
+        "origin_y": "-w_50/2",
+        "size_y": "w_50",
+        "size_x": "-l_trace"
+      },
       "width": 1.0,
       "start_angle": 0.0,
       "sweep": 90.0,
       "axis": "z",
-      "thickness": 0.0
+      "thickness": 0.0,
+      "cuts": []
+    },
+    {
+      "name": "Out1",
+      "material": "PEC",
+      "start": [
+        5.867848345501359,
+        2.199141003279681,
+        0.0
+      ],
+      "stop": [
+        7.2878483455013585,
+        12.199141003279681,
+        0.0
+      ],
+      "priority": 0,
+      "kind": "box",
+      "center": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "radius": 1.0,
+      "visible": true,
+      "params": {
+        "size_x": "w_50",
+        "size_y": "l_trace",
+        "origin_x": "r_ring * cos(deg2rad(ang_end)) - w_50/2",
+        "origin_y": "r_ring * sin(deg2rad(ang_end)) - w_70/4"
+      },
+      "width": 1.0,
+      "start_angle": 0.0,
+      "sweep": 90.0,
+      "axis": "z",
+      "thickness": 0.0,
+      "cuts": []
+    },
+    {
+      "name": "Out2",
+      "material": "PEC",
+      "start": [
+        5.867848345501359,
+        -2.199141003279681,
+        0.0
+      ],
+      "stop": [
+        7.2878483455013585,
+        -12.199141003279681,
+        0.0
+      ],
+      "priority": 0,
+      "kind": "box",
+      "center": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "radius": 1.0,
+      "visible": true,
+      "params": {
+        "size_x": "w_50",
+        "size_y": "-l_trace",
+        "origin_x": "r_ring * cos(deg2rad(ang_end)) - w_50/2",
+        "origin_y": "-r_ring * sin(deg2rad(ang_end)) + w_70/4"
+      },
+      "width": 1.0,
+      "start_angle": 0.0,
+      "sweep": 90.0,
+      "axis": "z",
+      "thickness": 0.0,
+      "cuts": []
+    },
+    {
+      "name": "Substrate",
+      "material": "Substrate",
+      "start": [
+        -30.0,
+        -25.0,
+        0.0
+      ],
+      "stop": [
+        20.0,
+        25.0,
+        -0.6
+      ],
+      "priority": 0,
+      "kind": "box",
+      "center": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "radius": 1.0,
+      "visible": true,
+      "params": {
+        "size_x": "l_pcb",
+        "size_y": "w_pcb",
+        "origin_y": "-w_pcb/2",
+        "origin_x": "-l_pcb/2-o_pcb",
+        "size_z": "-h_sub"
+      },
+      "width": 1.0,
+      "start_angle": 0.0,
+      "sweep": 90.0,
+      "axis": "z",
+      "thickness": 0.0,
+      "cuts": []
     }
   ],
-  "ports": [],
+  "ports": [
+    {
+      "name": "Port1",
+      "number": 1,
+      "start": [
+        -27.0,
+        -0.71,
+        0.0
+      ],
+      "stop": [
+        -17.0,
+        0.71,
+        -0.6
+      ],
+      "prop_dir": "x",
+      "exc_dir": "z",
+      "excite": 0.0,
+      "meas_shift": 4.0,
+      "feed_r": 50.0,
+      "priority": 10,
+      "visible": true,
+      "params": {
+        "size_z": "-h_sub",
+        "size_y": "w_50",
+        "origin_y": "-w_50/2",
+        "origin_x": "-r_ring-l_trace-10"
+      },
+      "show_prop_arrow": true,
+      "show_exc_arrows": true
+    },
+    {
+      "name": "Port2",
+      "number": 2,
+      "start": [
+        5.867848345501359,
+        22.19914100327968,
+        0.0
+      ],
+      "stop": [
+        7.2878483455013585,
+        12.199141003279681,
+        -0.6
+      ],
+      "prop_dir": "y",
+      "exc_dir": "z",
+      "excite": 0.0,
+      "meas_shift": 4.0,
+      "feed_r": 50.0,
+      "priority": 10,
+      "visible": true,
+      "params": {
+        "size_z": "-h_sub",
+        "origin_y": "r_ring * sin(deg2rad(ang_end)) - w_70/4+l_trace+10",
+        "origin_x": "r_ring * cos(deg2rad(ang_end)) - w_50/2",
+        "size_x": "w_50"
+      },
+      "show_prop_arrow": true,
+      "show_exc_arrows": true
+    },
+    {
+      "name": "Port3",
+      "number": 3,
+      "start": [
+        5.867848345501359,
+        -22.19914100327968,
+        0.0
+      ],
+      "stop": [
+        7.2878483455013585,
+        -12.199141003279681,
+        -0.6
+      ],
+      "prop_dir": "y",
+      "exc_dir": "z",
+      "excite": 0.0,
+      "meas_shift": 4.0,
+      "feed_r": 50.0,
+      "priority": 10,
+      "visible": true,
+      "params": {
+        "size_z": "-h_sub",
+        "origin_y": "-r_ring * sin(deg2rad(ang_end)) + w_70/4-l_trace-10",
+        "origin_x": "r_ring * cos(deg2rad(ang_end)) - w_50/2",
+        "size_x": "w_50"
+      },
+      "show_prop_arrow": true,
+      "show_exc_arrows": true
+    }
+  ],
   "sim": {
     "unit": 0.001,
     "f0": 2500000000.0,
@@ -85,17 +302,17 @@
       "PEC",
       "PML_8"
     ],
-    "mesh_res": 1.6,
+    "mesh_res": 0.3,
     "feed_shift_scale": 2.0,
-    "nr_ts": 40000,
-    "end_criteria": 0.001,
+    "nr_ts": 60000,
+    "end_criteria": -20.0,
     "pads": [
-      16.0,
-      16.0,
-      16.0,
-      16.0,
       0.0,
-      16.0
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      8.0
     ],
     "ref_impedance": 50.0,
     "face_visible": [
@@ -107,10 +324,49 @@
       false
     ]
   },
+  "lumped": [
+    {
+      "name": "Lumped",
+      "start": [
+        5.867848345501359,
+        2.199141003279681,
+        0.0
+      ],
+      "stop": [
+        7.2878483455013585,
+        -2.199141003279681,
+        0.0
+      ],
+      "ny": "y",
+      "R": 100.0,
+      "C": 0.0,
+      "L": 0.0,
+      "caps": true,
+      "LEtype": 1,
+      "priority": 10,
+      "visible": true,
+      "params": {
+        "size_x": "w_50",
+        "origin_x": "r_ring * cos(deg2rad(ang_end)) - w_50/2",
+        "origin_y": "r_ring * sin(deg2rad(ang_end)) - w_70/4",
+        "size_y": "-((r_ring * sin(deg2rad(ang_end)))- -r_ring * sin(deg2rad(ang_end)))+w_70/2"
+      }
+    }
+  ],
   "axes_visible": true,
-  "grid_visible": true,
+  "grid_visible": false,
   "grid_spacing": 5.0,
   "grid_plane": "xy",
-  "variables": {},
+  "variables": {
+    "r_ring": 7.0,
+    "w_50": 1.42,
+    "w_70": 0.78,
+    "l_trace": 10.0,
+    "ang_end": 20.0,
+    "h_sub": 0.6,
+    "w_pcb": 50.0,
+    "l_pcb": 50.0,
+    "o_pcb": 5.0
+  },
   "version": 1
 }

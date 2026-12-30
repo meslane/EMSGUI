@@ -97,6 +97,24 @@ class Port:  # pylint: disable=too-many-instance-attributes
 
 
 @dataclass
+class LumpedElement:  # pylint: disable=too-many-instance-attributes
+    """An openEMS lumped RLC element defined by a start/stop box."""
+
+    name: str
+    start: list
+    stop: list
+    ny: str = "x"
+    resistance: float = 50.0
+    capacitance: float = 0.0
+    inductance: float = 0.0
+    caps: bool = True
+    le_type: int = 0
+    priority: int = 10
+    visible: bool = True
+    params: dict = field(default_factory=dict)
+
+
+@dataclass
 class SimSettings:  # pylint: disable=too-many-instance-attributes
     """FDTD excitation, mesh, and run limits."""
 
@@ -109,7 +127,7 @@ class SimSettings:  # pylint: disable=too-many-instance-attributes
     mesh_res: float = 1.6
     feed_shift_scale: float = 2.0
     nr_ts: int = 40000
-    end_criteria: float = 1e-3
+    end_criteria: float = -20.0
     pads: list = field(
         default_factory=lambda: [16.0, 16.0, 16.0, 16.0, 0.0, 16.0]
     )
@@ -125,6 +143,7 @@ class Project:
     solids: list
     ports: list
     sim: SimSettings
+    lumped: list = field(default_factory=list)
     axes_visible: bool = True
     grid_visible: bool = True
     grid_spacing: float = 5.0
@@ -151,10 +170,17 @@ def unique_name(names, prefix):
 
 
 _NUMBER = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+GEOM_FUNCS = {
+    "sin": math.sin,
+    "cos": math.cos,
+    "tan": math.tan,
+    "deg2rad": math.radians,
+    "rad2deg": math.degrees,
+}
 
 
 class _GeomParser:
-    """Parse a geometry expression of numbers, variables, and + - * /."""
+    """Parse a geometry expression of numbers, variables, functions, and + - * /."""
 
     def __init__(self, text, variables):
         self.text = str(text).strip()
@@ -230,11 +256,25 @@ class _GeomParser:
             ):
                 self.i += 1
             name = self.text[start : self.i]
+            if self._peek() == "(":
+                return self._call(name)
             if name not in self.variables:
                 raise ValueError(f"unknown design variable: {name}")
             self.used = True
             return float(self.variables[name])
         raise ValueError(f"invalid geometry value: {self.text or '(empty)'}")
+
+    def _call(self, name):
+        """Parse and evaluate one function call."""
+        if name not in GEOM_FUNCS:
+            raise ValueError(f"unknown function: {name}")
+        self._skip()
+        self.i += 1
+        value = self.expr()
+        if self._peek() != ")":
+            raise ValueError("missing closing parenthesis")
+        self.i += 1
+        return GEOM_FUNCS[name](value)
 
     def finish(self):
         """Raise if any input remains after the expression."""
@@ -286,6 +326,30 @@ def _arc_axis_name(axis):
     """Return a valid arc axis name, defaulting to z."""
     name = str(axis).strip().lower()
     return name if name in "xyz" else "z"
+
+
+def ny_name(ny):
+    """Return x, y, or z for an openEMS lumped-element direction."""
+    name = str(ny).strip().lower()
+    if name in ("0", "1", "2"):
+        return "xyz"[int(name)]
+    if name in "xyz" and len(name) == 1:
+        return name
+    raise ValueError("ny must be x, y, or z")
+
+
+def check_lumped(element):
+    """Raise ValueError if a lumped element is not usable by openEMS."""
+    axis = "xyz".index(ny_name(element.ny))
+    if abs(float(element.stop[axis]) - float(element.start[axis])) < 1e-12:
+        raise ValueError("lumped element size along ny must be nonzero")
+    values = (element.resistance, element.capacitance, element.inductance)
+    if min(float(value) for value in values) < 0:
+        raise ValueError("R, C, and L must be >= 0")
+    if all(float(value) <= 0 for value in values):
+        raise ValueError("at least one of R, C, or L must be > 0")
+    if int(element.le_type) not in (0, 1):
+        raise ValueError("LEtype must be 0 (parallel) or 1 (series)")
 
 
 def arc_axes(axis):
@@ -426,23 +490,30 @@ def _resolve_solid(solid, variables):
         solid.stop = [start[i] + size[i] for i in range(3)]
 
 
+def _resolve_box(obj, variables):
+    """Rewrite a start/stop box from origin and size bindings."""
+    start = [
+        _geom(obj, f"origin_{axis}", obj.start[i], variables)
+        for i, axis in enumerate("xyz")
+    ]
+    size = [
+        _geom(obj, f"size_{axis}", obj.stop[i] - obj.start[i], variables)
+        for i, axis in enumerate("xyz")
+    ]
+    obj.start = start
+    obj.stop = [start[i] + size[i] for i in range(3)]
+
+
 def resolve_geometry(project):
-    """Rewrite solid and port coordinates from design-variable bindings."""
+    """Rewrite solid, port, and lumped coordinates from design-variable bindings."""
     variables = project.variables
     for solid in project.solids:
         for item in each_solid(solid):
             _resolve_solid(item, variables)
     for port in project.ports:
-        start = [
-            _geom(port, f"origin_{axis}", port.start[i], variables)
-            for i, axis in enumerate("xyz")
-        ]
-        size = [
-            _geom(port, f"size_{axis}", port.stop[i] - port.start[i], variables)
-            for i, axis in enumerate("xyz")
-        ]
-        port.start = start
-        port.stop = [start[i] + size[i] for i in range(3)]
+        _resolve_box(port, variables)
+    for element in project.lumped:
+        _resolve_box(element, variables)
 
 
 def solid_bounds(solid):
@@ -477,6 +548,19 @@ def solid_bounds(solid):
         for i in range(3)
     ]
     return [low[i] - pad[i] for i in range(3)], [high[i] + pad[i] for i in range(3)]
+
+
+def end_criteria_db(value):
+    """Return end criteria in dB, converting an older linear energy fraction."""
+    value = float(value)
+    if 0.0 < value <= 1.0:
+        return 10.0 * math.log10(value)
+    return value
+
+
+def end_criteria_linear(db):
+    """Return the openEMS linear energy fraction for an end-criteria dB value."""
+    return 10.0 ** (float(db) / 10.0)
 
 
 def blank_project():
@@ -515,6 +599,24 @@ def _material_from_dict(data):
         color=data.get("color", "#8ab4d4"),
         transparency=float(data.get("transparency", 0.45)),
         display=data.get("display", "solid"),
+    )
+
+
+def _lumped_from_dict(data):
+    """Build a LumpedElement from saved JSON, filling openEMS defaults."""
+    return LumpedElement(
+        name=data["name"],
+        start=list(data.get("start", [0.0, 0.0, 0.0])),
+        stop=list(data.get("stop", [1.0, 0.0, 0.0])),
+        ny=ny_name(data.get("ny", "x")),
+        resistance=float(data.get("resistance", data.get("R", 50.0))),
+        capacitance=float(data.get("capacitance", data.get("C", 0.0))),
+        inductance=float(data.get("inductance", data.get("L", 0.0))),
+        caps=bool(data.get("caps", True)),
+        le_type=int(data.get("le_type", data.get("LEtype", 0))),
+        priority=int(data.get("priority", 10)),
+        visible=bool(data.get("visible", True)),
+        params=dict(data.get("params", {})),
     )
 
 
@@ -581,6 +683,7 @@ def project_from_dict(data):
             )
             for item in data["ports"]
         ],
+        lumped=[_lumped_from_dict(item) for item in data.get("lumped", [])],
         sim=SimSettings(
             unit=float(sim.get("unit", 1e-3)),
             f0=float(sim["f0"]),
@@ -589,7 +692,7 @@ def project_from_dict(data):
             mesh_res=float(sim["mesh_res"]),
             feed_shift_scale=float(sim.get("feed_shift_scale", 2.0)),
             nr_ts=int(sim["nr_ts"]),
-            end_criteria=float(sim["end_criteria"]),
+            end_criteria=end_criteria_db(sim["end_criteria"]),
             pads=list(sim["pads"]),
             ref_impedance=float(sim.get("ref_impedance", 50.0)),
             face_visible=list(sim.get("face_visible", [True] * 6)),

@@ -219,7 +219,7 @@
     "mesh_res": 0.2,
     "feed_shift_scale": 2.0,
     "nr_ts": 40000,
-    "end_criteria": 0.01,
+    "end_criteria": -20.0,
     "pads": [
       0.0,
       0.0,
